@@ -128,16 +128,35 @@ if(IE_AVX2_FLAG)
     target_compile_options(ie_simd PRIVATE ${IE_AVX2_FLAG})
 endif()
 
+# ---- CPU/platform library (runtime detection, portable) --------------------
+add_library(ie_platform STATIC src/ie_cpu.c src/cpu_features.c)
+ie_configure_target(ie_platform)
+
 # ---- environment/diagnostics tool -----------------------------------------
-add_executable(inference_env src/main.c src/ie_cpu.c)
+add_executable(inference_env src/main.c)
 ie_configure_target(inference_env)
 target_compile_definitions(inference_env PRIVATE IE_AVX2_BUILD=${IE_AVX2_BUILD})
-target_link_libraries(inference_env PRIVATE Threads::Threads ie_simd)
+target_link_libraries(inference_env PRIVATE Threads::Threads ie_platform ie_simd)
 
-# ---- smoke test ------------------------------------------------------------
+# ---- CPU-features probe (testing) ------------------------------------------
+add_executable(cpu_features_probe tests/test_cpu_features.c)
+ie_configure_target(cpu_features_probe)
+target_compile_definitions(cpu_features_probe PRIVATE IE_AVX2_BUILD=${IE_AVX2_BUILD})
+target_link_libraries(cpu_features_probe PRIVATE Threads::Threads ie_platform)
+
+# ---- smoke tests -----------------------------------------------------------
 if(IE_ENABLE_TESTS)
     enable_testing()
     add_test(NAME env_smoke COMMAND inference_env)
     set_tests_properties(env_smoke PROPERTIES
         PASS_REGULAR_EXPRESSION "Environment ready")
+
+    add_test(NAME cpu_features_default COMMAND cpu_features_probe)
+    set_tests_properties(cpu_features_default PROPERTIES
+        PASS_REGULAR_EXPRESSION "cpu_features probe OK")
+
+    add_test(NAME cpu_features_omp COMMAND cpu_features_probe)
+    set_tests_properties(cpu_features_omp PROPERTIES
+        ENVIRONMENT "OMP_NUM_THREADS=3"
+        PASS_REGULAR_EXPRESSION "max_threads : 3")
 endif()
