@@ -178,6 +178,15 @@ add_executable(matmul_fp32_probe tests/test_matmul_fp32.c)
 ie_configure_target(matmul_fp32_probe)
 target_link_libraries(matmul_fp32_probe PRIVATE ie_matmul ie_tensor)
 
+# ---- quantization module ------------------------------------------------------
+add_library(ie_quantize STATIC src/quantize.c)
+ie_configure_target(ie_quantize)
+target_link_libraries(ie_quantize PRIVATE ie_tensor)
+
+add_executable(quantization_probe tests/test_quantization.c)
+ie_configure_target(quantization_probe)
+target_link_libraries(quantization_probe PRIVATE ie_quantize ie_tensor)
+
 # ---- smoke tests -----------------------------------------------------------
 if(IE_ENABLE_TESTS)
     enable_testing()
@@ -201,4 +210,8 @@ if(IE_ENABLE_TESTS)
     add_test(NAME matmul_fp32_smoke COMMAND matmul_fp32_probe)
     set_tests_properties(matmul_fp32_smoke PROPERTIES
         PASS_REGULAR_EXPRESSION "matmul fp32 tests OK")
+
+    add_test(NAME quantization_smoke COMMAND quantization_probe)
+    set_tests_properties(quantization_smoke PROPERTIES
+        PASS_REGULAR_EXPRESSION "quantization tests OK")
 endif()
