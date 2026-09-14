@@ -23,6 +23,7 @@
  */
 
 #include "tensor.h"
+#include "quantization.h"
 
 /* ---- GEMM variant selectors (for the future dispatcher) ---------------- */
 #define GEMM_SCALAR_FP32   0   /* portable fp32 triple loop                  */
@@ -34,15 +35,10 @@
 
 /* ---- quantized storage parameters ---------------------------------------- */
 /*
- * quantization_params_t - affine quantization mapping
- *   real   = (q - zero_point) * scale
- *   q      = round((real / scale) + zero_point)
- * Per-tensor (single scale/zero-point) for inputs A, B and accumulator C.
+ * quantization_params_t (scale, zero_point, scheme, calibration range) is
+ * defined in quantization.h; the int8 kernels consume those per-tensor
+ * parameters for the A/B inputs and the INT32 accumulator C.
  */
-typedef struct {
-    float    scale;      /* > 0 */
-    int32_t  zero_point; /* int8 range [-128, 127] for qA/qB */
-} quantization_params_t;
 
 /* ---- GEMM configuration -------------------------------------------------- */
 typedef struct {
