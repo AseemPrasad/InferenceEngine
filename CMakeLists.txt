@@ -1,0 +1,143 @@
+cmake_minimum_required(VERSION 3.15)
+
+project(InferenceEngine
+        VERSION 0.1.0
+        DESCRIPTION "Portable INT8 neural-network inference engine"
+        LANGUAGES C)
+
+set(CMAKE_C_STANDARD 99)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_C_EXTENSIONS OFF)
+
+if(NOT CMAKE_BUILD_TYPE)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type (Debug/Release)" FORCE)
+endif()
+
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+
+option(IE_ENABLE_NATIVE "Tune for the build host (-march=native); disable for portable binaries" ON)
+option(IE_ENABLE_AVX2   "Compile engine SIMD kernels with AVX2" ON)
+option(IE_WERROR        "Treat compiler warnings as errors" ON)
+option(IE_ENABLE_TESTS  "Register a CTest smoke test" ON)
+
+include(CheckCCompilerFlag)
+find_package(Threads REQUIRED)
+
+# ---- toolchain detection -------------------------------------------------
+if(MSVC)
+    set(IE_COMPILER_ID "MSVC")
+    set(IE_WARN_FLAGS      /W4)
+    set(IE_WERROR_FLAG     /WX)
+    set(IE_RELEASE_OPTS    /O2 "/arch:AVX2")
+    set(IE_DEBUG_OPTS      /Od /Zi /RTC1)
+    set(IE_AVX2_BUILD      1)
+elseif(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
+    if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
+        set(IE_COMPILER_ID "GCC")
+    else()
+        set(IE_COMPILER_ID "${CMAKE_C_COMPILER_ID}")
+    endif()
+    set(IE_WARN_FLAGS      -Wall -Wextra -Wpedantic)
+    set(IE_WERROR_FLAG     -Werror)
+    set(IE_RELEASE_OPTS    -O3)
+    set(IE_DEBUG_OPTS      -g -O0)
+    set(IE_AVX2_BUILD      0)
+    if(IE_ENABLE_AVX2)
+        check_c_compiler_flag("-mavx2" IE_C_HAS_AVX2)
+        if(IE_C_HAS_AVX2)
+            set(IE_AVX2_FLAG "-mavx2")
+            set(IE_AVX2_BUILD 1)
+        endif()
+    endif()
+    if(IE_ENABLE_NATIVE AND NOT CMAKE_CROSSCOMPILING)
+        check_c_compiler_flag("-march=native" IE_C_HAS_MARCH_NATIVE)
+        if(IE_C_HAS_MARCH_NATIVE)
+            list(APPEND IE_RELEASE_OPTS -march=native)
+            set(IE_NATIVE_FLAG "-march=native")
+        endif()
+    endif()
+else()
+    message(WARNING "Untested compiler '${CMAKE_C_COMPILER_ID}', continuing without warning/optimization flags")
+    set(IE_COMPILER_ID  "${CMAKE_C_COMPILER_ID}")
+    set(IE_WARN_FLAGS   "")
+    set(IE_WERROR_FLAG  "")
+    set(IE_RELEASE_OPTS "")
+    set(IE_DEBUG_OPTS   "")
+    set(IE_AVX2_BUILD   0)
+endif()
+
+if(NOT DEFINED IE_AVX2_FLAG)
+    set(IE_AVX2_FLAG "")
+endif()
+if(NOT DEFINED IE_NATIVE_FLAG)
+    set(IE_NATIVE_FLAG "")
+endif()
+
+if(CMAKE_BUILD_TYPE STREQUAL "Debug")
+    string(REPLACE ";" " " IE_CURRENT_OPTS "${IE_DEBUG_OPTS}")
+    set(IE_BUILD_TYPE "Debug")
+else()
+    string(REPLACE ";" " " IE_CURRENT_OPTS "${IE_RELEASE_OPTS}")
+    set(IE_BUILD_TYPE "Release")
+endif()
+
+if(CMAKE_USE_PTHREADS_INIT)
+    set(IE_THREAD_BACKEND "pthread")
+elseif(WIN32)
+    set(IE_THREAD_BACKEND "win32")
+else()
+    set(IE_THREAD_BACKEND "none")
+endif()
+
+message(STATUS "Toolchain  : ${IE_COMPILER_ID}")
+message(STATUS "Build type : ${IE_BUILD_TYPE}")
+message(STATUS "C flags    : ${IE_CURRENT_OPTS}")
+if(IE_AVX2_FLAG)
+    message(STATUS "AVX2       : ${IE_AVX2_FLAG} (compiled into ie_simd object library)")
+else()
+    message(STATUS "AVX2       : disabled for this toolchain")
+endif()
+message(STATUS "Threads    : ${IE_THREAD_BACKEND}")
+
+# ---- common flags/definitions helper -------------------------------------
+function(ie_configure_target tgt)
+    if(IE_WARN_FLAGS)
+        target_compile_options(${tgt} PRIVATE ${IE_WARN_FLAGS})
+    endif()
+    if(IE_WERROR AND IE_WERROR_FLAG)
+        target_compile_options(${tgt} PRIVATE ${IE_WERROR_FLAG})
+    endif()
+    target_compile_options(${tgt} PRIVATE
+        "$<$<CONFIG:Release>:${IE_RELEASE_OPTS}>"
+        "$<$<CONFIG:Debug>:${IE_DEBUG_OPTS}>")
+    target_compile_definitions(${tgt} PRIVATE
+        IE_COMPILER="${IE_COMPILER_ID}"
+        IE_BUILD_TYPE="${IE_BUILD_TYPE}"
+        IE_OPT_FLAGS="${IE_CURRENT_OPTS}"
+        IE_NATIVE_FLAG="${IE_NATIVE_FLAG}"
+        IE_THREAD_BACKEND="${IE_THREAD_BACKEND}")
+    target_include_directories(${tgt} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+endfunction()
+
+# ---- AVX2 SIMD object library (portable scalar fallback built everywhere) -
+add_library(ie_simd OBJECT src/ie_simd.c)
+set_target_properties(ie_simd PROPERTIES POSITION_INDEPENDENT_CODE ON)
+ie_configure_target(ie_simd)
+target_compile_definitions(ie_simd PRIVATE IE_HAVE_AVX2=${IE_AVX2_BUILD})
+if(IE_AVX2_FLAG)
+    target_compile_options(ie_simd PRIVATE ${IE_AVX2_FLAG})
+endif()
+
+# ---- environment/diagnostics tool -----------------------------------------
+add_executable(inference_env src/main.c src/ie_cpu.c)
+ie_configure_target(inference_env)
+target_compile_definitions(inference_env PRIVATE IE_AVX2_BUILD=${IE_AVX2_BUILD})
+target_link_libraries(inference_env PRIVATE Threads::Threads ie_simd)
+
+# ---- smoke test ------------------------------------------------------------
+if(IE_ENABLE_TESTS)
+    enable_testing()
+    add_test(NAME env_smoke COMMAND inference_env)
+    set_tests_properties(env_smoke PROPERTIES
+        PASS_REGULAR_EXPRESSION "Environment ready")
+endif()

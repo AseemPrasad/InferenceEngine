@@ -1,0 +1,10 @@
+build/
+build-*/
+
+# Python staging dir
+__pycache__/
+*.pyc
+
+# Model artifacts
+models/*.onnx
+models/*.tflite
