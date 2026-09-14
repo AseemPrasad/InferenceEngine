@@ -169,6 +169,15 @@ add_executable(tensor_probe tests/test_tensor.c)
 ie_configure_target(tensor_probe)
 target_link_libraries(tensor_probe PRIVATE ie_tensor)
 
+# ---- matmul module -----------------------------------------------------------
+add_library(ie_matmul STATIC src/matmul_scalar.c)
+ie_configure_target(ie_matmul)
+target_link_libraries(ie_matmul PRIVATE ie_tensor)
+
+add_executable(matmul_fp32_probe tests/test_matmul_fp32.c)
+ie_configure_target(matmul_fp32_probe)
+target_link_libraries(matmul_fp32_probe PRIVATE ie_matmul ie_tensor)
+
 # ---- smoke tests -----------------------------------------------------------
 if(IE_ENABLE_TESTS)
     enable_testing()
@@ -188,4 +197,8 @@ if(IE_ENABLE_TESTS)
     add_test(NAME tensor_smoke COMMAND tensor_probe)
     set_tests_properties(tensor_smoke PROPERTIES
         PASS_REGULAR_EXPRESSION "tensor tests OK")
+
+    add_test(NAME matmul_fp32_smoke COMMAND matmul_fp32_probe)
+    set_tests_properties(matmul_fp32_smoke PROPERTIES
+        PASS_REGULAR_EXPRESSION "matmul fp32 tests OK")
 endif()

@@ -5,8 +5,9 @@
  * matmul.h - dense matrix multiplication kernels for the INT8 engine.
  *
  * Convention: C[m x n] = alpha * (A[m x k] @ B[k x n]) + beta * C[m x n].
- * A and B are 2-D tensor_t views (or 1-D for a single row/column, in
- * which case shape[0] is the row/column extent and shape[1] must be 1).
+ * A, B and C must be 2-D row-major tensor_t views with shape[0] = rows and
+ * shape[1] = columns; the dtype is FP32 for the scalar FP32 kernel and INT8/
+ * INT32 for the quantized kernel.
  *
  * `transposeA`/`transposeB` select the trailing dimensions used as the
  * matmul inner dimension:
@@ -77,10 +78,10 @@ int  matmul_int8_scalar(tensor_t *A, tensor_t *B, tensor_t *C,
 float compute_gops(int m, int n, int k, float time_seconds);
 
 /*
- * validate_gemm_shapes - checks that A, B, C exist with 1-D/2-D shapes and
- * that the m/n/k declared in the incoming tensors are consistent with the
- * transposes. Returns 0 if everything is consistent (== the code for
- * "not invalid"), -1 otherwise.
+ * validate_gemm_shapes - checks that A, B, C exist with 2-D shapes and
+ * that the m/n/k implied by the shapes are consistent with the
+ * transposes and with C. Returns 0 if everything is consistent
+ * (== the code for "not invalid"), -1 otherwise.
  */
 int validate_gemm_shapes(tensor_t *A, tensor_t *B, tensor_t *C,
                          int transposeA, int transposeB);
