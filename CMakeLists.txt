@@ -144,6 +144,14 @@ ie_configure_target(cpu_features_probe)
 target_compile_definitions(cpu_features_probe PRIVATE IE_AVX2_BUILD=${IE_AVX2_BUILD})
 target_link_libraries(cpu_features_probe PRIVATE Threads::Threads ie_platform)
 
+# ---- tensor module -----------------------------------------------------------
+add_library(ie_tensor STATIC src/tensor.c)
+ie_configure_target(ie_tensor)
+
+add_executable(tensor_probe tests/test_tensor.c)
+ie_configure_target(tensor_probe)
+target_link_libraries(tensor_probe PRIVATE ie_tensor)
+
 # ---- smoke tests -----------------------------------------------------------
 if(IE_ENABLE_TESTS)
     enable_testing()
@@ -159,4 +167,8 @@ if(IE_ENABLE_TESTS)
     set_tests_properties(cpu_features_omp PROPERTIES
         ENVIRONMENT "OMP_NUM_THREADS=3"
         PASS_REGULAR_EXPRESSION "max_threads : 3")
+
+    add_test(NAME tensor_smoke COMMAND tensor_probe)
+    set_tests_properties(tensor_smoke PROPERTIES
+        PASS_REGULAR_EXPRESSION "tensor tests OK")
 endif()
