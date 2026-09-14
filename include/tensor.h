@@ -17,17 +17,19 @@
  *   and its element index is offset / element_size.
  *
  * Memory ownership:
- *   owner == 1  -> the tensor module allocated `data` (aligned allocator)
- *                  and tensor_free() will release it.
+ *   owner == 1  -> the tensor module allocated `data` and tensor_free()
+ *                  will release it.
  *   owner == 0  -> `data` was supplied externally; tensor_free() leaves it
  *                  untouched (v1 supports no zero-copy views, this only
  *                  covers hand-built structs).
  *
- * Alignment:
- *   Default allocation is 64-byte aligned for SIMD / cache-line efficiency.
+ * Allocation:
+ *   tensor_create()           -> plain malloc(); aligned == 0.
+ *   tensor_create_aligned(a)  -> posix_memalign/_aligned_malloc at `a`
+ *                                bytes (power of two, >= 16); aligned == 1
+ *                                on success. Falls back to malloc with a
+ *                                warning if the platform allocator fails.
  *   `aligned` = 1 when the stored pointer starts on a 64-byte boundary.
- *   The required alignment must be a power of two and at least
- *   sizeof(void*); requested alignment is asserted at allocation time.
  */
 
 #include <stddef.h>
@@ -43,8 +45,7 @@
 #define TENSOR_DEFAULT_ALIGNMENT 64
 
 typedef struct {
-    float  *data;      /* element storage, 64-byte aligned by default; NULL if
-                          not allocated */
+    void   *data;      /* element storage; NULL if not allocated */
     int     shape[TENSOR_MAX_NDIM]; /* batch, height, width, channels */
     int     ndim;                   /* 1..TENSOR_MAX_NDIM */
     int64_t strides[TENSOR_MAX_NDIM]; /* BYTE offsets between elements,
@@ -56,21 +57,26 @@ typedef struct {
 } tensor_t;
 
 /*
- * tensor_create - allocate an uninitialized tensor with the default
- * 64-byte alignment. Returns NULL on invalid dtype/ndim/shape or on
- * allocation failure.
+ * tensor_create - allocate an uninitialized tensor via malloc()
+ * (no alignment guarantee; aligned == 0). Returns NULL on invalid
+ * dtype/ndim/shape, integer overflow, or allocation failure.
  */
 tensor_t *tensor_create(int dtype, int ndim, int *shape);
 
 /*
- * tensor_create_aligned - like tensor_create but with an explicit
- * alignment (power of two >= sizeof(void*)); asserted at allocation time.
+ * tensor_create_aligned - like tensor_create but with aligned element
+ * storage. `alignment` must be a power of two >= 16; it is asserted at
+ * allocation time. On success the pointer meets the requested alignment
+ * and `aligned` is set to 1 when it lands on a 64-byte boundary (always
+ * the case for alignment >= 64). Falls back to tensor_create() (with a
+ * warning) if the aligned allocator is unavailable or fails.
  */
 tensor_t *tensor_create_aligned(int dtype, int ndim, int *shape, int alignment);
 
 /*
- * tensor_free - release `data` when owner==1, then the struct itself.
- * Safe on NULL.
+ * tensor_free - release `data` when owner==1, set data == NULL, then
+ * release the struct itself. Safe on NULL. Aborts in debug builds if a
+ * double-free is detected (owner==1 but data already NULL).
  */
 void tensor_free(tensor_t *t);
 
@@ -93,13 +99,15 @@ int tensor_validate(tensor_t *t);
 
 /*
  * Element accessors. `indices` must point to ndim values. Every access is
- * bounds-checked against shape[]; out-of-range calls return 0 / do nothing.
+ * bounds-checked against shape[]; out-of-range accesses assert in debug
+ * builds and return a safe sentinel in release builds (NaN for f32, 0 for
+ * i8; setters become no-ops).
  *
  * The accessors are dtype-aware: the element is read/written according to
- * t->dtype and converted to/from the accessor's C type. This guarantees
- * the data buffer is always read with the exact element width (no
- * wrong-width reads), and float->int conversions are clamped to the
- * destination type's range (no undefined behavior on overflow).
+ * t->dtype (casting the void* data buffer to the appropriate typed
+ * pointer) and converted to/from the accessor's C type. float->int
+ * conversions are clamped to the destination type's range, so there is no
+ * undefined behavior on overflow.
  */
 float   tensor_get_f32(tensor_t *t, int *indices);
 void    tensor_set_f32(tensor_t *t, int *indices, float val);
