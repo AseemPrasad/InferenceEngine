@@ -225,8 +225,8 @@ else()
     message(WARNING "No pthreads on this platform: threaded matmul targets disabled")
 endif()
 
-# ---- sequential model execution (src/inference.c) ---------------------------
-add_library(ie_model STATIC src/inference.c)
+# ---- sequential model execution (src/inference.c + src/model.c) -------------
+add_library(ie_model STATIC src/inference.c src/model.c)
 ie_configure_target(ie_model)
 target_link_libraries(ie_model PRIVATE ie_matmul ie_quantize ie_tensor)
 if(CMAKE_USE_PTHREADS_INIT)
@@ -236,6 +236,11 @@ else()
     # keep the dispatch guard explicit; inference.c degrades to 1-thread.
     target_compile_definitions(ie_model PRIVATE IE_HAVE_THREADED=0)
 endif()
+
+# end-to-end tiny-model probe (models/tiny_model.c ships in the repo)
+add_executable(inference_probe tests/test_inference.c models/tiny_model.c)
+ie_configure_target(inference_probe)
+target_link_libraries(inference_probe PRIVATE ie_model ie_tensor)
 
 # ---- quantization module ------------------------------------------------------
 add_library(ie_quantize STATIC src/quantize.c)
@@ -296,4 +301,9 @@ if(IE_ENABLE_TESTS)
     add_test(NAME quantization_smoke COMMAND quantization_probe)
     set_tests_properties(quantization_smoke PROPERTIES
         PASS_REGULAR_EXPRESSION "quantization tests OK")
+
+    add_test(NAME inference_smoke COMMAND inference_probe)
+    set_tests_properties(inference_smoke PROPERTIES
+        PASS_REGULAR_EXPRESSION "inference tests OK"
+        TIMEOUT 120)
 endif()
