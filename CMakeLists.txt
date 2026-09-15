@@ -215,12 +215,26 @@ if(CMAKE_USE_PTHREADS_INIT)
     add_library(ie_matmul_threaded STATIC src/matmul_multithreaded.c)
     ie_configure_target(ie_matmul_threaded)
     target_link_libraries(ie_matmul_threaded PRIVATE ie_matmul ie_threadpool)
+    # PUBLIC so consumers (e.g. ie_model) know the threaded kernel exists.
+    target_compile_definitions(ie_matmul_threaded PUBLIC IE_HAVE_THREADED=1)
 
     add_executable(matmul_threaded_probe tests/test_matmul_threaded.c)
     ie_configure_target(matmul_threaded_probe)
     target_link_libraries(matmul_threaded_probe PRIVATE ie_matmul_threaded ie_tensor)
 else()
     message(WARNING "No pthreads on this platform: threaded matmul targets disabled")
+endif()
+
+# ---- sequential model execution (src/inference.c) ---------------------------
+add_library(ie_model STATIC src/inference.c)
+ie_configure_target(ie_model)
+target_link_libraries(ie_model PRIVATE ie_matmul ie_quantize ie_tensor)
+if(CMAKE_USE_PTHREADS_INIT)
+    # picks up IE_HAVE_THREADED=1 (PUBLIC) from ie_matmul_threaded
+    target_link_libraries(ie_model PRIVATE ie_matmul_threaded)
+else()
+    # keep the dispatch guard explicit; inference.c degrades to 1-thread.
+    target_compile_definitions(ie_model PRIVATE IE_HAVE_THREADED=0)
 endif()
 
 # ---- quantization module ------------------------------------------------------

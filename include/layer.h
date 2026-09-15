@@ -10,12 +10,13 @@
  * tensor cached in model_t.layer_outputs.
  *
  * LAYER TYPES
- *   LAYER_MATMUL   quantized matrix multiply + optional bias, then requantize
- *                  to the output activation quantization (qA_out).
- *   LAYER_RELU     rectified linear unit, applied on the FP32 dequantized
- *                  activation before requantizing to qA_out.
- *   LAYER_OUTPUT   terminal identity: emits the model's FP32 result into the
- *                  caller-supplied output tensor (see model.h).
+ *   LAYER_MATMUL   quantized matrix multiply + optional bias. The INCOMING
+ *                  activation is quantized with qA_in, multiplied in exact
+ *                  int32, and dequantized back to a FP32 output by the
+ *                  kernel (bias, if any, is added on the FP32 result).
+ *   LAYER_RELU     rectified linear unit on the FP32 activation: max(0, x).
+ *   LAYER_OUTPUT   terminal identity: the FP32 model result is copied into
+ *                  the caller-supplied output tensor (see model.h).
  *
  * SHAPE CONVENTION (MATMUL):
  *   C[m x n] = A[m x k] @ W[k x n], where:
@@ -32,9 +33,13 @@
  *   the scale/zero-point used when the bias was derived.
  *
  * QUANTIZATION
- *   qW / qB describe the static weights/bias; qA_in the activation entering
- *   the layer; qA_out the activation the layer writes. Every layer may use
- *   different parameters, though tiny models typically share one scale.
+ *   qW / qB describe the static weights/bias. qA_in is used by the layer
+ *   itself to quantize its incoming activation for the matmul; qA_out
+ *   records the quantization expected of the layer's FP32 output when a
+ *   downstream layer consumes it (the consumer re-quantizes with its own
+ *   qA_in, so qA_out is informative; scale > 0 is enforced by the kernel's
+ *   FP32-output validation). Every layer may use different parameters,
+ *   though tiny models typically share one scale.
  *
  * OWNERSHIP
  *   The layer does not own its tensors: it borrows `weights`/`bias` (static,

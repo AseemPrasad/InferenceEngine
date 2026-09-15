@@ -7,29 +7,36 @@
  * A model_t owns an ordered array of layer_t nodes plus the per-layer
  * activation cache. v1 executes strictly sequentially:
  *
- *   y0 = input                      (caller tensor; quantization qInput)
- *   yi = layer_i(y_{i-1})           for i in 0..num_layers-1
- *   result = dequantize(y_{last})   written into the caller's FP32 output
+ *   y0 = input                       (FP32 activation, 1-D or 2-D)
+ *   yi = layer_i(y_{i-1})            for i in 0..num_layers-1
+ *   result = y_last (FP32)           copied into the caller's output tensor
  *
- * Activation tensors between layers are INT8; each LAYER_MATMUL / LAYER_RELU
- * node requantizes its output with its own qA_out before the next layer runs.
+ * Activations flow between layers as FP32. Each LAYER_MATMUL node quantizes
+ * its INCOMING activation to INT8 with its own qA_in, computes the
+ * exact-int32 GEMM, and receives an FP32-dequantized result; requantization
+ * is decided by the consumer, not the producer.
  *
  * NUMERICS (v1)
- *   MATMUL node: kernel C = A @ W in exact int32, dequantized once with
- *   qW->scale (see matmul_int8_* in matmul.h), then the FP32/INT32 bias (if
- *   any) is added per output element, then requantized to INT8 via qA_out
- *   (round-half-away, clamped, clips counted/logged). A zero-point of 0
- *   (symmetric) is required for the matmul operands, matching the locked v1
- *   kernel contract; qA_out is used unmodified.
- *   RELU node: x = max(dequantize(y_in), 0), requantized to qA_out.
- *   OUTPUT node: terminal identity; the model result is dequantized into the
- *   caller's `output` tensor (DTYPE_FLOAT32).
+ *   MATMUL node: quantize input with qA_in (symmetric, as the locked v1
+ *   kernel contract requires), GEMM in exact int32 with the kernel
+ *   dequantizing once to FP32 using qA_in->scale * qW->scale (see
+ *   matmul_int8_* in matmul.h), then add the FP32/INT32 bias (if any) per
+ *   output column. Result stays FP32.
+ *   RELU node: FP32 max(0, x); output requantization is not performed here.
+ *   OUTPUT node: terminal identity; model_infer copies the final FP32
+ *   activation into the caller's DTYPE_FLOAT32 `output` tensor.
+ *   layer->qA_out records the quantization expected of the layer's FP32
+ *   output when a downstream layer consumes it. It is informative (the
+ *   consumer re-quantizes with its own qA_in); only scale > 0 is enforced,
+ *   because the FP32-output kernel path validates qC_out.
  *
  * THREADING
  *   model_infer() forwards `num_threads` into the matmul dispatch: 1 ->
- *   single-threaded kernel (matmul_int8_avx2 with automatic runtime fallback),
- *   >1 -> matmul_int8_blocked_threaded. num_threads must be in
- *   [1, GEMM_MAX_THREADS]. The quantize/relu/blas post-pass is single-threaded.
+ *   single-threaded kernel (matmul_int8_avx2 with automatic runtime
+ *   fallback), >1 -> matmul_int8_blocked_threaded. num_threads must be in
+ *   [1, GEMM_MAX_THREADS]. On builds without pthreads (no IE_HAVE_THREADED)
+ *   the >1 case silently runs single-threaded; results are unchanged. The
+ *   quantize/relu/bias post-pass is single-threaded.
  *
  * RETURN CODES (all functions returning int)
  *   0  success
@@ -78,12 +85,15 @@ typedef struct {
                                      slots are NULL until filled in order by
                                      model_add_layer() (owned)               */
     int num_layers;               /* fixed capacity == array length          */
-    tensor_t **layer_outputs;     /* per-layer INT8 activation cache, indexed
+    tensor_t **layer_outputs;     /* per-layer FP32 activation cache, indexed
                                      by layer position; allocated on the first
                                      model_infer() call, freed by model_free  */
     int input_size;               /* input activation element count per row   */
     int output_size;              /* final result element count              */
-    quantization_params_t qInput; /* input activation quantization           */
+    quantization_params_t qInput; /* reserved in v1: input arrives as FP32 and
+                                     each layer quantizes with its own qA_in;
+                                     kept for serialization/metadata and the
+                                     future INT8-input path                   */
     char *name;                   /* model label (owned copy)                */
 } model_t;
 
@@ -110,13 +120,14 @@ void model_free(model_t *m);
 int model_add_layer(model_t *m, layer_t *layer);
 
 /*
- * model_infer - run the model sequentially on `input` and write the
- * FP32-dequantized result into `output` (DTYPE_FLOAT32, output_size
- * elements). `input` is DTYPE_INT8 with `input_size` elements per row and
- * quantization qInput, interpreted as an m x k activation so the first
- * MATMUL layer's m/k agree with it. `num_threads` in [1, GEMM_MAX_THREADS].
- * Layer activations are cached in model->layer_outputs for inspection and are
- * reused on subsequent calls. Returns 0 on success, -1/-2/-3 per the contract.
+ * model_infer - run the model sequentially on `input` and write the final
+ * FP32 activation into `output` (DTYPE_FLOAT32, output_size elements).
+ * `input` is a DTYPE_FLOAT32 activation (1-D with input_size elements, or
+ * 2-D [m x input_size]) whose quantization is chosen per layer by each
+ * LAYER_MATMUL node's qA_in (a 1-D input is promoted to [1 x input_size]).
+ * `num_threads` in [1, GEMM_MAX_THREADS]. Layer activations are cached in
+ * model->layer_outputs for inspection; a previous run's cache is released
+ * at the start of each call. Returns 0 on success, -1/-2/-3 per the contract.
  */
 int model_infer(model_t *m, tensor_t *input, tensor_t *output, int num_threads);
 
