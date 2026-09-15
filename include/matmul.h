@@ -29,7 +29,7 @@
 /* ---- GEMM variant selectors (for the future dispatcher) ---------------- */
 #define GEMM_SCALAR_FP32   0   /* portable fp32 triple loop                  */
 #define GEMM_SCALAR_INT8   1   /* portable int8 triple loop (all dtypes)     */
-#define GEMM_BLOCKED_INT8  2   /* cache-blocked int8 kernels                 */
+#define GEMM_BLOCKED_INT8  2   /* cache-blocked int8 kernel (i->j->k tiles)  */
 #define GEMM_AVX2_INT8     3   /* AVX2/vpmaddubsw int8 kernel (x86 runtime)  */
 
 #define GEMM_MAX_THREADS   8
@@ -85,6 +85,29 @@ int  matmul_int8_scalar(tensor_t *A, tensor_t *B, tensor_t *C_out,
                         quantization_params_t *qC_in,
                         quantization_params_t *qC_out,
                         gemm_config_t config);
+
+/*
+ * matmul_int8_blocked - cache-blocked sibling of matmul_int8_scalar().
+ * Same v1 contract and numerics; results are bit-identical because the
+ * int32 accumulator cannot overflow, so the chunked summation order
+ * (i -> j -> k tiles, MC x NC accumulator tiles, KC k-steps) cannot change
+ * a single output element.
+ *
+ * v1 restriction: transposeA and transposeB must BOTH be 0, otherwise -2
+ * is returned. A transposed operand strides its k dimension by the full
+ * row width, which destroys the KC working-set bound (32 KB A/B chunks)
+ * documented in src/matmul_blocked.c; transposed calls must fall back to
+ * matmul_int8_scalar().
+ *
+ * The tile sizes MC, KC, NC, the cache working-set analysis, and how to
+ * override them (-DMC=... etc.) are documented at the top of
+ * src/matmul_blocked.c.
+ */
+int  matmul_int8_blocked(tensor_t *A, tensor_t *B, tensor_t *C_out,
+                         quantization_params_t *qA, quantization_params_t *qB,
+                         quantization_params_t *qC_in,
+                         quantization_params_t *qC_out,
+                         gemm_config_t config);
 
 /*
  * compute_gops - throughput of a completed gemm:

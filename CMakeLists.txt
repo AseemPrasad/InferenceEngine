@@ -170,7 +170,10 @@ ie_configure_target(tensor_probe)
 target_link_libraries(tensor_probe PRIVATE ie_tensor)
 
 # ---- matmul module -----------------------------------------------------------
-add_library(ie_matmul STATIC src/matmul_scalar.c src/matmul_int8_scalar.c)
+add_library(ie_matmul STATIC
+    src/matmul_scalar.c
+    src/matmul_int8_scalar.c
+    src/matmul_blocked.c)
 ie_configure_target(ie_matmul)
 target_link_libraries(ie_matmul PRIVATE ie_tensor)
 
@@ -181,6 +184,10 @@ target_link_libraries(matmul_fp32_probe PRIVATE ie_matmul ie_tensor)
 add_executable(matmul_int8_probe tests/test_matmul_int8_scalar.c)
 ie_configure_target(matmul_int8_probe)
 target_link_libraries(matmul_int8_probe PRIVATE ie_matmul ie_quantize ie_tensor)
+
+add_executable(matmul_blocked_probe tests/test_matmul_blocked.c)
+ie_configure_target(matmul_blocked_probe)
+target_link_libraries(matmul_blocked_probe PRIVATE ie_matmul ie_tensor)
 
 # ---- quantization module ------------------------------------------------------
 add_library(ie_quantize STATIC src/quantize.c)
@@ -218,6 +225,10 @@ if(IE_ENABLE_TESTS)
     add_test(NAME matmul_int8_smoke COMMAND matmul_int8_probe)
     set_tests_properties(matmul_int8_smoke PROPERTIES
         PASS_REGULAR_EXPRESSION "matmul int8 tests OK")
+
+    add_test(NAME matmul_blocked_smoke COMMAND matmul_blocked_probe)
+    set_tests_properties(matmul_blocked_smoke PROPERTIES
+        PASS_REGULAR_EXPRESSION "matmul blocked tests OK")
 
     add_test(NAME quantization_smoke COMMAND quantization_probe)
     set_tests_properties(quantization_smoke PROPERTIES
