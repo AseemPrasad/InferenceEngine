@@ -6,8 +6,8 @@
  *
  * Convention: C[m x n] = alpha * (A[m x k] @ B[k x n]) + beta * C[m x n].
  * A, B and C must be 2-D row-major tensor_t views with shape[0] = rows and
- * shape[1] = columns; the dtype is FP32 for the scalar FP32 kernel and INT8/
- * INT32 for the quantized kernel.
+ * shape[1] = columns; the dtype is FP32 for the scalar FP32 kernel and INT8
+ * for the quantized kernel (C_out is FP32 or INT8, see the INT8 contract).
  *
  * `transposeA`/`transposeB` select the trailing dimensions used as the
  * matmul inner dimension:
@@ -17,8 +17,9 @@
  * RETURN CODES (all kernels):
  *   0  success
  *  -1  invalid tensor shapes (mismatched/oversized; see validate_gemm_shapes)
- *  -2  invalid config (num_threads out of [1, GEMM_MAX_THREADS], alpha/beta
- *      outside [0,1] for INT8 with integer storage, transpose not 0/1, ...)
+ *  -2  invalid config (num_threads out of [1, GEMM_MAX_THREADS], transpose
+ *      not 0/1, INT8 alpha/beta not exactly 1.0/0.0 or accumulator size
+ *      beyond int32, ...)
  *  -3  allocation failure
  */
 
@@ -36,8 +37,8 @@
 /* ---- quantized storage parameters ---------------------------------------- */
 /*
  * quantization_params_t (scale, zero_point, scheme, calibration range) is
- * defined in quantization.h; the int8 kernels consume those per-tensor
- * parameters for the A/B inputs and the INT32 accumulator C.
+ * defined in quantization.h; the int8 kernels consume per-tensor parameters
+ * for the A/B inputs and the requantization of the C_out result.
  */
 
 /* ---- GEMM configuration -------------------------------------------------- */
@@ -59,12 +60,31 @@ int  matmul_fp32_scalar(tensor_t *A, tensor_t *B, tensor_t *C,
 
 /*
  * matmul_int8_scalar - quantized GEMM with 32-bit accumulation.
- * A, B are INT8 with qA/qB (0 permitted only for fp32 fallback), C is
- * INT32 (accumulator) with qC applied on store. Returns 0 on success.
+ *
+ * v1 contract (locked):
+ *   - A and B must be DTYPE_INT8 with symmetric params: qA/qB scales finite
+ *     and > 0, zero_point == 0 for both.
+ *   - alpha must be exactly 1.0f and beta exactly 0.0f (integer storage has
+ *     no FP32 C read-back and no alpha/beta scaling in v1).
+ *   - The dot product is accumulated in int32 and dequantized once per
+ *     output element:
+ *         out = (float)sum(A_q[p] * B_q[p]) * qA->scale * qB->scale
+ *     with no output scaling and no zero-point adjustment.
+ *   - C_out is DTYPE_FLOAT32 (dequantized) or DTYPE_INT8 (requantized via
+ *     qC_out->scale: round-half-away from zero, clamped to [-128,127] and
+ *     logged; no zero-point adjustment, so qC_out->zero_point must be 0).
+ *   - qC_in is reserved for the future INT32-accumulator path; any value
+ *     (including NULL) is accepted and ignored in v1.
+ *   - Every |int8 product| <= 128*127, so each accumulator is bounded by
+ *     k * 128*127. k > INT32_MAX / (128*127) (~132104) can overflow int32
+ *     and is rejected with -2 before any integer work runs.
+ * Returns 0 on success.
  */
-int  matmul_int8_scalar(tensor_t *A, tensor_t *B, tensor_t *C,
+int  matmul_int8_scalar(tensor_t *A, tensor_t *B, tensor_t *C_out,
                         quantization_params_t *qA, quantization_params_t *qB,
-                        quantization_params_t *qC, gemm_config_t config);
+                        quantization_params_t *qC_in,
+                        quantization_params_t *qC_out,
+                        gemm_config_t config);
 
 /*
  * compute_gops - throughput of a completed gemm:
