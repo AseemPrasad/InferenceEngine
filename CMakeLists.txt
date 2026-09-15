@@ -222,6 +222,15 @@ else()
         ie_matmul ie_tensor ie_platform)
 endif()
 
+# ---- end-to-end inference benchmark (tiny model: latency + accuracy) -------
+# Not registered with ctest (timing numbers are environment-dependent; the
+# accuracy table is the deterministic part). Run on an idle pinned machine.
+add_executable(inference_benchmark benchmark/benchmark_inference.c
+               models/tiny_model.c)
+ie_configure_target(inference_benchmark)
+target_link_libraries(inference_benchmark PRIVATE
+    ie_model ie_matmul ie_platform ie_tensor)
+
 # ---- thread pool + multithreaded blocked matmul (requires pthreads) --------
 if(CMAKE_USE_PTHREADS_INIT)
     add_library(ie_threadpool STATIC src/thread_pool.c)
