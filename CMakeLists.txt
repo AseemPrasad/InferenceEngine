@@ -193,6 +193,23 @@ add_executable(benchmark_blocked benchmark/benchmark_blocked.c)
 ie_configure_target(benchmark_blocked)
 target_link_libraries(benchmark_blocked PRIVATE ie_matmul ie_tensor)
 
+# ---- thread pool + multithreaded blocked matmul (requires pthreads) --------
+if(CMAKE_USE_PTHREADS_INIT)
+    add_library(ie_threadpool STATIC src/thread_pool.c)
+    ie_configure_target(ie_threadpool)
+    target_link_libraries(ie_threadpool PRIVATE Threads::Threads)
+
+    add_library(ie_matmul_threaded STATIC src/matmul_multithreaded.c)
+    ie_configure_target(ie_matmul_threaded)
+    target_link_libraries(ie_matmul_threaded PRIVATE ie_matmul ie_threadpool)
+
+    add_executable(matmul_threaded_probe tests/test_matmul_threaded.c)
+    ie_configure_target(matmul_threaded_probe)
+    target_link_libraries(matmul_threaded_probe PRIVATE ie_matmul_threaded ie_tensor)
+else()
+    message(WARNING "No pthreads on this platform: threaded matmul targets disabled")
+endif()
+
 # ---- quantization module ------------------------------------------------------
 add_library(ie_quantize STATIC src/quantize.c)
 ie_configure_target(ie_quantize)
@@ -237,6 +254,13 @@ if(IE_ENABLE_TESTS)
     add_test(NAME benchmark_blocked COMMAND benchmark_blocked)
     set_tests_properties(benchmark_blocked PROPERTIES
         PASS_REGULAR_EXPRESSION "benchmark blocked OK")
+
+    if(CMAKE_USE_PTHREADS_INIT)
+        add_test(NAME matmul_threaded_smoke COMMAND matmul_threaded_probe)
+        set_tests_properties(matmul_threaded_smoke PROPERTIES
+            PASS_REGULAR_EXPRESSION "matmul threaded tests OK"
+            TIMEOUT 120)
+    endif()
 
     add_test(NAME quantization_smoke COMMAND quantization_probe)
     set_tests_properties(quantization_smoke PROPERTIES

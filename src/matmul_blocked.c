@@ -222,11 +222,26 @@ static unsigned char *aligned_scratch(size_t bytes, int8_t **out)
     return raw;
 }
 
-int matmul_int8_blocked(tensor_t *A, tensor_t *B, tensor_t *C_out,
-                        quantization_params_t *qA, quantization_params_t *qB,
-                        quantization_params_t *qC_in,
-                        quantization_params_t *qC_out,
-                        gemm_config_t config)
+/* ---- internal computation on a row range (no validation) ------------------ */
+/*
+ * matmul_int8_blocked_rows - compute rows [row_start, row_end) of C = Aq @ Bq.
+ *
+ * The caller must have validated all config, tensor, and quantization
+ * parameters beforehand.  The only runtime check kept here is the
+ * defensive cache-budget guard (it depends only on compile-time constants
+ * and is therefore either always-pass or always-fail per TU).
+ *
+ * Each invocation allocates its own 64-byte-aligned scratch so the
+ * function is safe to call from any thread (the threaded entry point
+ * relies on this).
+ */
+int matmul_int8_blocked_rows(tensor_t *A, tensor_t *B, tensor_t *C_out,
+                              quantization_params_t *qA,
+                              quantization_params_t *qB,
+                              quantization_params_t *qC_in,
+                              quantization_params_t *qC_out,
+                              gemm_config_t config,
+                              int row_start, int row_end)
 {
     int m = config.m, n = config.n, k = config.k;
     int out_is_int8;
@@ -242,6 +257,138 @@ int matmul_int8_blocked(tensor_t *A, tensor_t *B, tensor_t *C_out,
 #if defined(IE_BLOCKED_PROFILE)
     uint64_t t0;
 #endif
+
+    (void)qC_in; /* reserved; unused in v1 */
+
+    if (row_start >= row_end) {
+        return 0; /* nothing to do (e.g. a thread with 0 rows) */
+    }
+
+    /* defensive cache-budget check (compile-time constant; always the same) */
+    if (IE_BLOCKED_CACCUM_BYTES > IE_BLOCKED_L1_BYTES ||
+        IE_BLOCKED_TILE_BYTES > IE_BLOCKED_L2_BYTES) {
+        return -2;
+    }
+
+    out_is_int8 = (C_out->dtype == DTYPE_INT8);
+
+    /* ---- allocate scratch and begin computation ---------------------- */
+    raw_scratch = aligned_scratch((size_t)MC * (size_t)KC +
+                                  (size_t)KC * (size_t)NC, &a_block);
+    if (raw_scratch == NULL) {
+        I8_WARN("out of memory for scratch (%d*%d + %d*%d bytes)\n",
+                (int)MC, (int)KC, (int)KC, (int)NC);
+        return -3;
+    }
+    b_block = a_block + (size_t)MC * (size_t)KC;
+
+    Ad = (const int8_t *)A->data;
+    Bd = (const int8_t *)B->data;
+
+#if defined(IE_BLOCKED_PROFILE)
+    t0 = ie_now_ns();
+#endif
+
+    for (i_block = row_start; i_block < row_end; i_block += MC) {
+        i_max = tile_end(i_block, MC, row_end);
+        i_span = i_max - i_block;
+        for (j_block = 0; j_block < n; j_block += NC) {
+            int32_t c_accum[MC][NC];
+
+            j_max = tile_end(j_block, NC, n);
+            j_span = j_max - j_block;
+
+            for (i = 0; i < i_span; i++) {
+                for (j = 0; j < j_span; j++) {
+                    c_accum[i][j] = 0;
+                }
+            }
+
+            for (k_block = 0; k_block < k; k_block += KC) {
+                k_max = tile_end(k_block, KC, k);
+                p_span = k_max - k_block;
+
+                for (i = 0; i < i_span; i++) {
+                    memcpy(&a_block[i * p_span],
+                           &Ad[(i_block + i) * k + k_block], (size_t)p_span);
+                }
+                for (p = 0; p < p_span; p++) {
+                    memcpy(&b_block[p * j_span],
+                           &Bd[(k_block + p) * n + j_block], (size_t)j_span);
+                }
+
+                for (i = 0; i < i_span; i++) {
+                    int32_t *cr = &c_accum[i][0];
+                    const int8_t *arow = &a_block[i * p_span];
+                    for (p = 0; p < p_span; p++) {
+                        const int8_t av = arow[p];
+                        const int8_t *brow = &b_block[p * j_span];
+                        for (j = 0; j < j_span; j++) {
+                            cr[j] += (int32_t)av * (int32_t)brow[j];
+                        }
+                    }
+                }
+            }
+
+            for (i = 0; i < i_span; i++) {
+                for (j = 0; j < j_span; j++) {
+                    float real = (float)c_accum[i][j] * qA->scale *
+                                 qB->scale;
+
+                    idx_c[0] = i_block + i;
+                    idx_c[1] = j_block + j;
+                    if (out_is_int8) {
+                        int clipped = 0;
+                        int q = requant_int8(real, qC_out->scale, &clipped);
+                        if (clipped != 0) {
+                            I8_WARN("C[%d][%d] = %.9g requantized to %d\n",
+                                    idx_c[0], idx_c[1], real, q);
+                        }
+                        tensor_set_i8(C_out, idx_c, (int8_t)q);
+                    } else {
+                        tensor_set_f32(C_out, idx_c, real);
+                    }
+                }
+            }
+        }
+    }
+
+#if defined(IE_BLOCKED_PROFILE)
+    {
+        double sec = (double)(ie_now_ns() - t0) * 1e-9;
+        double gops = (2.0 * (double)m * (double)n * (double)k) /
+                      (sec * 1e9);
+        fprintf(stderr,
+                "[matmul_blocked] %d x %d x %d [%d..%d): "
+                "%.3f ms, %.3f GOPS\n",
+                m, n, k, row_start, row_end, sec * 1e3, gops);
+    }
+#endif
+
+    free(raw_scratch);
+    return 0;
+}
+
+/* ---- shared validation for the blocked family of entries --------------- */
+/*
+ * ie_validate_blocked_gemm - validate config, tensor shapes/storage, and
+ * quantization parameters for the blocked GEMM entries.
+ *
+ * Returns 0 if valid, otherwise the same error code the public API would
+ * return: -1 (tensor/storage/shape) or -2 (config/quant params).  Used by
+ * both matmul_int8_blocked() and matmul_int8_blocked_threaded() so the two
+ * entries reject inputs identically.
+ */
+int ie_validate_blocked_gemm(tensor_t *A, tensor_t *B, tensor_t *C_out,
+                             quantization_params_t *qA,
+                             quantization_params_t *qB,
+                             quantization_params_t *qC_in,
+                             quantization_params_t *qC_out,
+                             gemm_config_t config)
+{
+    int m = config.m, n = config.n, k = config.k;
+
+    (void)qC_in; /* reserved; unused in v1 */
 
     /* ---- validate config -------------------------------------------- */
     if (m < 1 || n < 1 || k < 1) {
@@ -284,8 +431,7 @@ int matmul_int8_blocked(tensor_t *A, tensor_t *B, tensor_t *C_out,
     if (A->dtype != DTYPE_INT8 || B->dtype != DTYPE_INT8) {
         return -1;
     }
-    out_is_int8 = (C_out->dtype == DTYPE_INT8);
-    if (!out_is_int8 && C_out->dtype != DTYPE_FLOAT32) {
+    if (C_out->dtype != DTYPE_FLOAT32 && C_out->dtype != DTYPE_INT8) {
         return -1; /* v1 supports only FP32 or INT8 output storage */
     }
 
@@ -309,114 +455,28 @@ int matmul_int8_blocked(tensor_t *A, tensor_t *B, tensor_t *C_out,
     if (!is_plain_positive(qC_out->scale)) {
         return -2;
     }
-    if (out_is_int8 && qC_out->zero_point != 0) {
+    if (C_out->dtype == DTYPE_INT8 && qC_out->zero_point != 0) {
         return -2; /* INT8 requant path has no zero-point adjustment */
     }
-    (void)qC_in; /* reserved for the INT32-accumulator path; unused in v1 */
 
-    /* -----------------------------------------------------------------
-     * compute C = Aq @ Bq in MC x NC tiles, KC k-steps, using 64-byte-
-     * aligned scratch A/B chunks. Scratch is allocated once per call (the
-     * whole budget is bounded by the L2 check above) and freed after.
-     */
-    raw_scratch = aligned_scratch((size_t)MC * (size_t)KC +
-                                  (size_t)KC * (size_t)NC, &a_block);
-    if (raw_scratch == NULL) {
-        I8_WARN("out of memory for scratch (%d*%d + %d*%d bytes)\n",
-                (int)MC, (int)KC, (int)KC, (int)NC);
-        return -3; /* allocation failure (see matmul.h return codes) */
-    }
-    b_block = a_block + (size_t)MC * (size_t)KC;
-
-    Ad = (const int8_t *)A->data;
-    Bd = (const int8_t *)B->data;
-
-#if defined(IE_BLOCKED_PROFILE)
-    t0 = ie_now_ns();
-#endif
-
-    for (i_block = 0; i_block < m; i_block += MC) {
-        i_max = tile_end(i_block, MC, m);
-        i_span = i_max - i_block;
-        for (j_block = 0; j_block < n; j_block += NC) {
-            int32_t c_accum[MC][NC];
-
-            j_max = tile_end(j_block, NC, n);
-            j_span = j_max - j_block;
-
-            /* C_accum is the temporary accumulator for this MC x NC tile;
-             * only the live (i_span x j_span) part is zeroed. */
-            for (i = 0; i < i_span; i++) {
-                for (j = 0; j < j_span; j++) {
-                    c_accum[i][j] = 0;
-                }
-            }
-
-            for (k_block = 0; k_block < k; k_block += KC) {
-                k_max = tile_end(k_block, KC, k);
-                p_span = k_max - k_block;
-
-                /* preload the A and B chunks into aligned scratch */
-                for (i = 0; i < i_span; i++) {
-                    memcpy(&a_block[i * p_span],
-                           &Ad[(i_block + i) * k + k_block], (size_t)p_span);
-                }
-                for (p = 0; p < p_span; p++) {
-                    memcpy(&b_block[p * j_span],
-                           &Bd[(k_block + p) * n + j_block], (size_t)j_span);
-                }
-
-                /* compact i -> p -> j dot; p is the best unroll target and
-                 * the j sweep reads b_block rows contiguously, so the
-                 * compiler can vectorize/software-pipeline the loop */
-                for (i = 0; i < i_span; i++) {
-                    int32_t *cr = &c_accum[i][0];
-                    const int8_t *arow = &a_block[i * p_span];
-                    for (p = 0; p < p_span; p++) {
-                        const int8_t av = arow[p];
-                        const int8_t *brow = &b_block[p * j_span];
-                        for (j = 0; j < j_span; j++) {
-                            cr[j] += (int32_t)av * (int32_t)brow[j];
-                        }
-                    }
-                }
-            }
-
-            /* store the finished tile: FP32 dequant or INT8 requant */
-            for (i = 0; i < i_span; i++) {
-                for (j = 0; j < j_span; j++) {
-                    float real = (float)c_accum[i][j] * qA->scale *
-                                 qB->scale;
-
-                    idx_c[0] = i_block + i;
-                    idx_c[1] = j_block + j;
-                    if (out_is_int8) {
-                        int clipped = 0;
-                        int q = requant_int8(real, qC_out->scale, &clipped);
-                        if (clipped != 0) {
-                            I8_WARN("C[%d][%d] = %.9g requantized to %d\n",
-                                    idx_c[0], idx_c[1], real, q);
-                        }
-                        tensor_set_i8(C_out, idx_c, (int8_t)q);
-                    } else {
-                        tensor_set_f32(C_out, idx_c, real);
-                    }
-                }
-            }
-        }
-    }
-
-#if defined(IE_BLOCKED_PROFILE)
-    {
-        double sec = (double)(ie_now_ns() - t0) * 1e-9;
-        double gops = (2.0 * (double)m * (double)n * (double)k) /
-                      (sec * 1e9);
-        fprintf(stderr,
-                "[matmul_blocked] %d x %d x %d: %.3f ms, %.3f GOPS\n",
-                m, n, k, sec * 1e3, gops);
-    }
-#endif
-
-    free(raw_scratch);
     return 0;
+}
+
+/* ---- public API (validates, then delegates) ----------------------------- */
+int matmul_int8_blocked(tensor_t *A, tensor_t *B, tensor_t *C_out,
+                        quantization_params_t *qA, quantization_params_t *qB,
+                        quantization_params_t *qC_in,
+                        quantization_params_t *qC_out,
+                        gemm_config_t config)
+{
+    int m = config.m;
+    int rc;
+
+    rc = ie_validate_blocked_gemm(A, B, C_out, qA, qB, qC_in, qC_out, config);
+    if (rc != 0) {
+        return rc;
+    }
+
+    return matmul_int8_blocked_rows(A, B, C_out, qA, qB, qC_in, qC_out,
+                                    config, 0, m);
 }

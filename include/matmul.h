@@ -122,6 +122,70 @@ int  matmul_int8_blocked(tensor_t *A, tensor_t *B, tensor_t *C_out,
                          gemm_config_t config);
 
 /*
+ * matmul_int8_blocked_rows - row-parameterized blocked GEMM (internal).
+ *
+ * Computes rows [row_start, row_end) of C = Aq @ Bq using the same
+ * cache-blocked algorithm as matmul_int8_blocked.  The caller must have
+ * validated all config/tensor/quantization parameters; this function
+ * only checks the cache budget defensively and returns early on
+ * row_start >= row_end.
+ *
+ * Each invocation allocates its own scratch, so it is safe to call from
+ * any thread (the threaded entry point relies on this).
+ *
+ * Returns 0 on success, -2 if the cache budget is violated, -3 on OOM.
+ */
+int  matmul_int8_blocked_rows(tensor_t *A, tensor_t *B, tensor_t *C_out,
+                               quantization_params_t *qA,
+                               quantization_params_t *qB,
+                               quantization_params_t *qC_in,
+                               quantization_params_t *qC_out,
+                               gemm_config_t config,
+                               int row_start, int row_end);
+
+/*
+ * ie_validate_blocked_gemm - shared validation for the blocked GEMM
+ * entries (internal; exposed so matmul_multithreaded.c uses the exact
+ * same checks as matmul_int8_blocked()).
+ *
+ * Returns 0 if valid, else the error code the public entries return:
+ * -1 (tensor shape/storage) or -2 (config/quantization parameters).
+ */
+int  ie_validate_blocked_gemm(tensor_t *A, tensor_t *B, tensor_t *C_out,
+                               quantization_params_t *qA,
+                               quantization_params_t *qB,
+                               quantization_params_t *qC_in,
+                               quantization_params_t *qC_out,
+                               gemm_config_t config);
+
+/*
+ * matmul_int8_blocked_threaded - multi-threaded INT8 blocked GEMM.
+ *
+ * Same contract and return codes as matmul_int8_blocked().  The M
+ * dimension is partitioned into config.num_threads contiguous row bands:
+ * each thread gets rows_per_thread = m/num_threads rows, and the first
+ * m%num_threads threads get one extra row (a cursor-based split, so no
+ * work is dropped and every thread touches a disjoint row band of C).
+ * Each thread independently calls the blocked kernel on its row slice;
+ * no locks are needed because A and B are read-only and each thread
+ * writes a disjoint row band of C (row-major layout guarantees no false
+ * sharing).
+ *
+ * When config.num_threads == 1 this function falls through to the
+ * single-threaded blocked kernel directly (no thread-pool overhead).
+ *
+ * Shared resources across threads:
+ *   A, B, qA, qB, qC_out: read-only
+ *   C: disjoint row writes (no false sharing)
+ */
+int  matmul_int8_blocked_threaded(tensor_t *A, tensor_t *B, tensor_t *C_out,
+                                   quantization_params_t *qA,
+                                   quantization_params_t *qB,
+                                   quantization_params_t *qC_in,
+                                   quantization_params_t *qC_out,
+                                   gemm_config_t config);
+
+/*
  * compute_gops - throughput of a completed gemm:
  *   gops = (2 * m * n * k) / time_seconds / 1e9
  * Guards against non-positive time (returns 0.0f).
