@@ -538,12 +538,136 @@ static void test_validation(void)
     tensor_free(tCbad);
 }
 
+static void test_sizes(void)
+{
+    /* Phase 5: all four benchmark sizes must stay bit-identical to scalar */
+    static const int sizes[4] = {64, 128, 256, 512};
+    int s;
+
+    printf("[cross-kernel at benchmark sizes 64/128/256/512]\n");
+    for (s = 0; s < 4; s++) {
+        int m = sizes[s], n = sizes[s], k = sizes[s];
+        int8_t *A, *B;
+        char label[64];
+
+        A = (int8_t *)malloc((size_t)m * k);
+        B = (int8_t *)malloc((size_t)k * n);
+        if (A == NULL || B == NULL) {
+            printf("  FAIL: malloc at size %d\n", sizes[s]);
+            nfail++;
+            free(A);
+            free(B);
+            return;
+        }
+        fill_rand_A(A, m, k, 100 + s);
+        fill_rand_B(B, k, n, 200 + s);
+        snprintf(label, sizeof(label), "cross-kernel %dx%dx%d", m, n, k);
+        run_cross_kernel(A, B, m, n, k, 0.002f, 0.002f, 1.0f, label);
+        free(A);
+        free(B);
+    }
+}
+
+/*
+ * Phase 5 overflow verification: the guard allows any k <=
+ * INT32_MAX/(128*127) = 132104, rejects k >= 132105, and the largest legal
+ * accumulation (-128*127*132104 = -2147482624) must still land inside int32
+ * and match the int64 reference exactly.
+ */
+static void test_accumulator_boundary(void)
+{
+    enum { K_OK = 132104, K_BAD = 132105 };
+    const int m = 2, n = 2;
+    int64_t acc[4];
+    int8_t *AI, *BI;
+    int i, j, p;
+
+    printf("[int32 accumulator boundary k=%d accepted / %d rejected]\n",
+           K_OK, K_BAD);
+
+    AI = (int8_t *)malloc((size_t)m * K_OK);
+    BI = (int8_t *)malloc((size_t)K_OK * n);
+    if (AI == NULL || BI == NULL) {
+        printf("  FAIL: malloc\n");
+        nfail++;
+        free(AI);
+        free(BI);
+        return;
+    }
+    for (i = 0; i < m; i++) {
+        for (p = 0; p < K_OK; p++) {
+            AI[i * K_OK + p] = -128;
+        }
+    }
+    for (p = 0; p < K_OK; p++) {
+        for (j = 0; j < n; j++) {
+            BI[p * n + j] = 127;
+        }
+    }
+
+    /* the exact maximum legal |sum| = K_OK * 128 * 127 = 2147482624, which
+     * is still inside int32 (INT32_MAX = 2147483647): no overflow here */
+    ref_i8_matmul(AI, BI, acc, m, n, K_OK);
+    for (i = 0; i < m * n; i++) {
+        CHECK(acc[i] == (int64_t)-128 * 127 * K_OK);
+        CHECK(acc[i] >= (int64_t)INT32_MIN && acc[i] <= (int64_t)INT32_MAX);
+    }
+
+    run_cross_kernel(AI, BI, m, n, K_OK, 1.0f, 1.0f, 0.0005f,
+                     "cross-kernel boundary k=132104");
+
+    /* one more K and the guard must reject (-2) before any integer work */
+    {
+        int8_t *AB = (int8_t *)malloc((size_t)m * K_BAD);
+        int8_t *BB = (int8_t *)malloc((size_t)K_BAD * n);
+        tensor_t *tA, *tB, *tC;
+        quantization_params_t qa, qb, qout;
+        gemm_config_t cfg;
+
+        if (AB == NULL || BB == NULL) {
+            printf("  FAIL: malloc\n");
+            nfail++;
+            free(AB);
+            free(BB);
+            free(AI);
+            free(BI);
+            return;
+        }
+        memset(AB, 0, (size_t)m * K_BAD);
+        memset(BB, 0, (size_t)K_BAD * n);
+        tA = make2d_i8(m, K_BAD, AB);
+        tB = make2d_i8(K_BAD, n, BB);
+        tC = make2d_f32(m, n, 0.0f);
+        make_params(1.0f, 1.0f, 1.0f, &qa, &qb, &qout);
+        make_cfg(m, n, K_BAD, &cfg);
+        if (tA == NULL || tB == NULL || tC == NULL) {
+            printf("  FAIL: tensor allocation\n");
+            nfail++;
+        } else {
+            CHECK(matmul_int8_scalar(tA, tB, tC, &qa, &qb, NULL,
+                                      &qout, cfg) == -2);
+            CHECK(matmul_int8_blocked(tA, tB, tC, &qa, &qb, NULL,
+                                      &qout, cfg) == -2);
+        }
+        tensor_free(tA);
+        tensor_free(tB);
+        tensor_free(tC);
+        free(AB);
+        free(BB);
+    }
+
+    free(AI);
+    free(BI);
+}
+
 int main(void)
 {
     test_known();
     test_small();
     test_remainders();
     test_exact_tiles();
+    test_sizes();
+    test_accumulator_boundary();
     test_validation();
 
     if (nfail == 0) {

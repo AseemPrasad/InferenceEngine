@@ -189,6 +189,10 @@ add_executable(matmul_blocked_probe tests/test_matmul_blocked.c)
 ie_configure_target(matmul_blocked_probe)
 target_link_libraries(matmul_blocked_probe PRIVATE ie_matmul ie_tensor)
 
+add_executable(benchmark_blocked benchmark/benchmark_blocked.c)
+ie_configure_target(benchmark_blocked)
+target_link_libraries(benchmark_blocked PRIVATE ie_matmul ie_tensor)
+
 # ---- quantization module ------------------------------------------------------
 add_library(ie_quantize STATIC src/quantize.c)
 ie_configure_target(ie_quantize)
@@ -229,6 +233,10 @@ if(IE_ENABLE_TESTS)
     add_test(NAME matmul_blocked_smoke COMMAND matmul_blocked_probe)
     set_tests_properties(matmul_blocked_smoke PROPERTIES
         PASS_REGULAR_EXPRESSION "matmul blocked tests OK")
+
+    add_test(NAME benchmark_blocked COMMAND benchmark_blocked)
+    set_tests_properties(benchmark_blocked PROPERTIES
+        PASS_REGULAR_EXPRESSION "benchmark blocked OK")
 
     add_test(NAME quantization_smoke COMMAND quantization_probe)
     set_tests_properties(quantization_smoke PROPERTIES

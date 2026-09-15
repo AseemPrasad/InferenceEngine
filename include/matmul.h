@@ -99,9 +99,21 @@ int  matmul_int8_scalar(tensor_t *A, tensor_t *B, tensor_t *C_out,
  * documented in src/matmul_blocked.c; transposed calls must fall back to
  * matmul_int8_scalar().
  *
- * The tile sizes MC, KC, NC, the cache working-set analysis, and how to
- * override them (-DMC=... etc.) are documented at the top of
- * src/matmul_blocked.c.
+ * Cache blocking v2: for each MC x NC tile and KC k-step the kernel copies
+ * the A and B chunks into 64-byte-aligned scratch buffers (single malloc +
+ * 64-byte over-alignment per call) and runs the dot over those local
+ * buffers, so the accessor/container boundary checks stay out of the hot
+ * loop. The tile working set ( (MC+NC)*KC + MC*NC*4 bytes) is validated
+ * against the documented L1/L2 cache budgets both at compile time and at
+ * kernel entry (-2 if violated).
+ *
+ * Tunables: MC, KC, NC, IE_BLOCKED_L1_BYTES and IE_BLOCKED_L2_BYTES are
+ * #ifndef macros (-DMC=... etc.); the 64-byte cache-line assumption, the
+ * working-set analysis and the documented scalar-vs-blocked trade-off
+ * (scalar wins ~64x64, blocked 2-4x from ~256x256) are at the top of
+ * src/matmul_blocked.c. Building with -DIE_BLOCKED_PROFILE adds per-call
+ * wall-clock timing/GOPS output. benchmark/benchmark_blocked.c quantifies
+ * the crossover.
  */
 int  matmul_int8_blocked(tensor_t *A, tensor_t *B, tensor_t *C_out,
                          quantization_params_t *qA, quantization_params_t *qB,
