@@ -122,6 +122,32 @@ int  matmul_int8_blocked(tensor_t *A, tensor_t *B, tensor_t *C_out,
                          gemm_config_t config);
 
 /*
+ * matmul_int8_avx2 - AVX2 SIMD sibling of matmul_int8_blocked().
+ * Same v1 contract and numerics; results are bit-identical to scalar and
+ * blocked because the int32 accumulator is exact (see matmul_int8_scalar
+ * for the k-bound guard that makes that true).
+ *
+ * The k-accumulation is vectorized along the STORE dimension: each 32-byte
+ * B row-chunk feeds 4 x 8-lane int32 accumulators (32 output columns per
+ * chunk, two chunks cover an NC=64 tile row). See src/matmul_avx2.c for
+ * the lane layout and why k cannot be vectorized element-wise on row-major
+ * B without a transpose.
+ *
+ * The SIMD path is compiled only when the translation unit is built with
+ * AVX2 enabled (-mavx2 / /arch:AVX2, see CMake's per-source flag for
+ * src/matmul_avx2.c) AND __AVX2__ is defined. At runtime it additionally
+ * requires ie_has_avx2() (CPUID + XCR0) and a one-time hsum self-check;
+ * on any of those being false the call degrades to matmul_int8_blocked(),
+ * which is bit-identical, so callers cannot observe the fallback except
+ * by timing.
+ */
+int  matmul_int8_avx2(tensor_t *A, tensor_t *B, tensor_t *C_out,
+                      quantization_params_t *qA, quantization_params_t *qB,
+                      quantization_params_t *qC_in,
+                      quantization_params_t *qC_out,
+                      gemm_config_t config);
+
+/*
  * matmul_int8_blocked_rows - row-parameterized blocked GEMM (internal).
  *
  * Computes rows [row_start, row_end) of C = Aq @ Bq using the same

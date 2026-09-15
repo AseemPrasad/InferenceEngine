@@ -173,9 +173,18 @@ target_link_libraries(tensor_probe PRIVATE ie_tensor)
 add_library(ie_matmul STATIC
     src/matmul_scalar.c
     src/matmul_int8_scalar.c
-    src/matmul_blocked.c)
+    src/matmul_blocked.c
+    src/matmul_avx2.c)
 ie_configure_target(ie_matmul)
-target_link_libraries(ie_matmul PRIVATE ie_tensor)
+# ie_matmul hosts the runtime AVX2 gate (ie_has_avx2) for the SIMD kernel.
+target_link_libraries(ie_matmul PRIVATE ie_tensor ie_platform)
+# matmul_avx2.c is the only file compiled with the AVX2 ISA, so the rest of
+# the library stays portable even on CPUs without AVX2 (-mavx2 for
+# GCC/Clang; MSVC gets /arch:AVX2 via the per-config Release opts below).
+if(IE_AVX2_BUILD AND IE_AVX2_FLAG)
+    set_source_files_properties(src/matmul_avx2.c PROPERTIES
+        COMPILE_FLAGS "${IE_AVX2_FLAG}")
+endif()
 
 add_executable(matmul_fp32_probe tests/test_matmul_fp32.c)
 ie_configure_target(matmul_fp32_probe)
@@ -188,6 +197,10 @@ target_link_libraries(matmul_int8_probe PRIVATE ie_matmul ie_quantize ie_tensor)
 add_executable(matmul_blocked_probe tests/test_matmul_blocked.c)
 ie_configure_target(matmul_blocked_probe)
 target_link_libraries(matmul_blocked_probe PRIVATE ie_matmul ie_tensor)
+
+add_executable(matmul_avx2_probe tests/test_matmul_avx2.c)
+ie_configure_target(matmul_avx2_probe)
+target_link_libraries(matmul_avx2_probe PRIVATE ie_matmul ie_tensor)
 
 add_executable(benchmark_blocked benchmark/benchmark_blocked.c)
 ie_configure_target(benchmark_blocked)
@@ -250,6 +263,10 @@ if(IE_ENABLE_TESTS)
     add_test(NAME matmul_blocked_smoke COMMAND matmul_blocked_probe)
     set_tests_properties(matmul_blocked_smoke PROPERTIES
         PASS_REGULAR_EXPRESSION "matmul blocked tests OK")
+
+    add_test(NAME matmul_avx2_smoke COMMAND matmul_avx2_probe)
+    set_tests_properties(matmul_avx2_smoke PROPERTIES
+        PASS_REGULAR_EXPRESSION "matmul avx2 tests OK")
 
     add_test(NAME benchmark_blocked COMMAND benchmark_blocked)
     set_tests_properties(benchmark_blocked PROPERTIES
