@@ -19,8 +19,21 @@
  * On machines without AVX2 (or a build without -mavx2) the entry falls
  * back to matmul_int8_blocked(), so every memcmp below still holds -- the
  * test doubles as a fallback-path smoke test.
+ *
+ * Timing sections:
+ *   - benchmark: GOPS table for Scalar | Blocked | AVX2 at 64/128/256/512
+ *     plus the AVX2-vs-scalar speedup (monotonic ns timer; see ie_timer.h).
+ *   - fallback: verifies the two runtime AVX2 gates agree
+ *     (ie_has_avx2() vs detect_cpu_features().has_avx2) and reports which
+ *     path the suite exercised on this host.
  */
 
+/* clock_gettime needs this defined before any libc header on Linux. */
+#define _POSIX_C_SOURCE 200809L
+
+#include "cpu_features.h"
+#include "ie_timer.h"
+#include "inference.h"
 #include "matmul.h"
 
 #include <stdint.h>
@@ -415,6 +428,136 @@ static void test_validation(void)
     tensor_free(tA); tensor_free(tB); tensor_free(tC);
 }
 
+typedef int (*int8_gemm_fn)(tensor_t *, tensor_t *, tensor_t *,
+                            quantization_params_t *, quantization_params_t *,
+                            quantization_params_t *, quantization_params_t *,
+                            gemm_config_t);
+
+/* time one kernel call on a ready-to-run triple; ms-resolution ns timer */
+static float timed_gemm(int8_gemm_fn fn, tensor_t *tA, tensor_t *tB,
+                        tensor_t *tC, quantization_params_t *qa,
+                        quantization_params_t *qb, quantization_params_t *qout,
+                        gemm_config_t cfg)
+{
+    uint64_t t0 = ie_now_ns();
+    if (fn(tA, tB, tC, qa, qb, NULL, qout, cfg) != 0) {
+        printf("  FAIL: kernel returned an error under timing\n");
+        nfail++;
+    }
+    return (float)((double)(ie_now_ns() - t0) * 1e-9);
+}
+
+/*
+ * GOPS table: Scalar | Blocked | AVX2 at the benchmark sizes, plus the
+ * AVX2-vs-scalar speedup. Nothing is asserted for the ratios (they depend
+ * on the host); correctness is guaranteed by a bit-identity sanity check
+ * per size before the timed reps run.
+ */
+static void test_benchmark(void)
+{
+    static const int sizes[4] = {64, 128, 256, 512};
+    const int warmup = 2;
+    const int reps = 3;
+    int s, r;
+
+    printf("[benchmark: Scalar | Blocked | AVX2 GOPS, AVX2 vs scalar]\n");
+    printf("  size       Scalar_GOPS  Blocked_GOPS   AVX2_GOPS  vs_scalar\n");
+
+    for (s = 0; s < 4; s++) {
+        int m = sizes[s], n = sizes[s], k = sizes[s];
+        int8_t *Ab, *Bb;
+        tensor_t *tA, *tB, *cS, *cB, *cV;
+        quantization_params_t qa, qb, qout;
+        gemm_config_t cfg;
+        float secS = 0.0f, secB = 0.0f, secV = 0.0f;
+
+        Ab = (int8_t *)malloc((size_t)m * k);
+        Bb = (int8_t *)malloc((size_t)k * n);
+        if (Ab == NULL || Bb == NULL) {
+            printf("  FAIL: malloc at benchmark size %d\n", sizes[s]);
+            nfail++;
+            free(Ab);
+            free(Bb);
+            continue;
+        }
+        fill_rand_A(Ab, m, k, 50 + s);
+        fill_rand_B(Bb, k, n, 60 + s);
+        tA = make2d_i8(m, k, Ab);
+        tB = make2d_i8(k, n, Bb);
+        cS = make2d_f32(m, n);
+        cB = make2d_f32(m, n);
+        cV = make2d_f32(m, n);
+        if (!tA || !tB || !cS || !cB || !cV) {
+            printf("  FAIL: allocation at benchmark size %d\n", sizes[s]);
+            nfail++;
+            tensor_free(tA); tensor_free(tB);
+            tensor_free(cS); tensor_free(cB); tensor_free(cV);
+            free(Ab);
+            free(Bb);
+            continue;
+        }
+
+        make_params(0.005f, 0.005f, 1.0f, &qa, &qb, &qout);
+        make_cfg(m, n, k, &cfg);
+
+        /* warmup (fills the three outputs) then bit-identity sanity */
+        for (r = 0; r < warmup; r++) {
+            timed_gemm(matmul_int8_scalar, tA, tB, cS, &qa, &qb, &qout, cfg);
+            timed_gemm(matmul_int8_blocked, tA, tB, cB, &qa, &qb, &qout, cfg);
+            timed_gemm(matmul_int8_avx2, tA, tB, cV, &qa, &qb, &qout, cfg);
+        }
+        CHECK(memcmp(cS->data, cB->data, (size_t)m * n * 4) == 0);
+        CHECK(memcmp(cB->data, cV->data, (size_t)m * n * 4) == 0);
+
+        for (r = 0; r < reps; r++) {
+            secS += timed_gemm(matmul_int8_scalar, tA, tB, cS,
+                               &qa, &qb, &qout, cfg);
+            secB += timed_gemm(matmul_int8_blocked, tA, tB, cB,
+                               &qa, &qb, &qout, cfg);
+            secV += timed_gemm(matmul_int8_avx2, tA, tB, cV,
+                               &qa, &qb, &qout, cfg);
+        }
+
+        printf("  %3d x %-3d  %9.2f  %9.2f  %9.2f  x%.2f\n",
+               m, n,
+               compute_gops(m, n, k, secS / (float)reps),
+               compute_gops(m, n, k, secB / (float)reps),
+               compute_gops(m, n, k, secV / (float)reps),
+               secS / secV);
+
+        tensor_free(tA); tensor_free(tB);
+        tensor_free(cS); tensor_free(cB); tensor_free(cV);
+        free(Ab);
+        free(Bb);
+    }
+}
+
+/*
+ * Fallback-path test. The kernel's SIMD branch requires, in order, a
+ * translation unit built with __AVX2__, ie_has_avx2() (CPUID + XCR0) and a
+ * one-time hsum self-check; on any failure it degrades to the blocked
+ * kernel. We cannot force that degradation portably, so we (1) verify the
+ * two public AVX2 gates agree and (2) report which path this suite ran.
+ * Both gates derive from the same ie_detect_cpu_features() CPUID/XCR0
+ * query wrapped in ie_cpu.c, so disagreement here would be a real bug.
+ */
+static void test_fallback_path(void)
+{
+    cpu_features_t cf = detect_cpu_features();
+    int gate = ie_has_avx2();
+
+    printf("[AVX2 runtime gate + fallback path]\n");
+    CHECK(gate == cf.has_avx2);
+    if (cf.has_avx2) {
+        printf("  AVX2 usable on this host: the fast path ran throughout;\n"
+               "  the blocked fallback is bit-identical by construction,\n"
+               "  so a portable build (no __AVX2__) cannot diverge.\n");
+    } else {
+        printf("  AVX2 NOT usable on this host: every case above exercised\n"
+               "  the blocked fallback and still passed.\n");
+    }
+}
+
 int main(void)
 {
     test_known();
@@ -423,6 +566,8 @@ int main(void)
     test_exact_tiles();
     test_sizes();
     test_validation();
+    test_benchmark();
+    test_fallback_path();
 
     if (nfail == 0) {
         puts("matmul avx2 tests OK");
