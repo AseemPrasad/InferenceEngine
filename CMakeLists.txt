@@ -206,6 +206,22 @@ add_executable(benchmark_blocked benchmark/benchmark_blocked.c)
 ie_configure_target(benchmark_blocked)
 target_link_libraries(benchmark_blocked PRIVATE ie_matmul ie_tensor)
 
+# ---- full benchmark harness (all kernels, 1/2/4/8 threads) ----------------
+# Not registered with ctest: a full run takes minutes at 512x512x512 scalar.
+# Build, then run it on an idle, pinned machine (see benchmark/benchmark.c).
+add_executable(benchmark_all benchmark/benchmark.c)
+ie_configure_target(benchmark_all)
+target_compile_definitions(benchmark_all PRIVATE IE_AVX2_BUILD=${IE_AVX2_BUILD})
+if(CMAKE_USE_PTHREADS_INIT)
+    target_compile_definitions(benchmark_all PRIVATE IE_HAVE_THREADED=1)
+    target_link_libraries(benchmark_all PRIVATE
+        ie_matmul ie_matmul_threaded ie_tensor ie_platform Threads::Threads)
+else()
+    target_compile_definitions(benchmark_all PRIVATE IE_HAVE_THREADED=0)
+    target_link_libraries(benchmark_all PRIVATE
+        ie_matmul ie_tensor ie_platform)
+endif()
+
 # ---- thread pool + multithreaded blocked matmul (requires pthreads) --------
 if(CMAKE_USE_PTHREADS_INIT)
     add_library(ie_threadpool STATIC src/thread_pool.c)
