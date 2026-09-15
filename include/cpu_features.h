@@ -37,7 +37,7 @@ typedef struct {
  * Portable paths:
  *   Linux     : sysconf(_SC_NPROCESSORS_ONLN)           -> logical cores
  *               /proc/cpuinfo (physical id / core id)    -> physical cores
- *               /sys/devices/system/cpu/cpu0/cache/index*/{level,size}
+ *               /sys/devices/system/cpu/cpu0/cache dirs (level + size files)
  *                                                        -> L1/L2/L3 sizes
  *   macOS/BSD : sysctlbyname("hw.ncpu", "hw.physicalcpu",
  *               "hw.l1[di]cachesize", "hw.l2cachesize", "hw.l3cachesize")

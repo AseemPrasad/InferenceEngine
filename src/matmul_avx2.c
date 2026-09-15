@@ -53,8 +53,8 @@
  * A YMM register is 32 bytes: lane L (0..7) of an int32 vector holds bytes
  * [4*L .. 4*L+4) little-endian. _mm256_cvtepi8_epi16(__m128i) sign-extends
  * the 16 int8 bytes of the 128-bit argument into 16 int16 lanes [0..15].
- * _mm256_srli_si256(v,16) right-shifts the 32-byte v by 16 bytes, moving
- * int16 lanes [8..15] into [0..7] so the following cvtepi16_epi32
+ * _mm256_extracti128_si256(v,1) pulls the upper 16 bytes into a __m128i,
+ * moving int16 lanes [8..15] into [0..7] so the following cvtepi16_epi32
  * sign-extends exactly the high half. Column mapping for acc[4*q + k]:
  *   acc[4*q+0] lane L -> C[j0 + q*32 + L],         L in [0..7]
  *   acc[4*q+1] lane L -> C[j0 + q*32 + 8 + L],
@@ -197,12 +197,6 @@ static int requant_int8(float value, float scale, int *clipped)
         return -128;
     }
     return round_away(q);
-}
-
-/* 1 if x is a finite, strictly positive float */
-static int is_plain_positive(float x)
-{
-    return x > 0.0f && x <= FLT_MAX;
 }
 
 /*
@@ -385,18 +379,20 @@ static int matmul_avx2_compute(tensor_t *A, tensor_t *B, tensor_t *C_out,
 
                             acc[4 * q + 0] = _mm256_add_epi32(
                                 acc[4 * q + 0],
-                                _mm256_cvtepi16_epi32(plo));
+                                _mm256_cvtepi16_epi32(
+                                    _mm256_castsi256_si128(plo)));
                             acc[4 * q + 1] = _mm256_add_epi32(
                                 acc[4 * q + 1],
                                 _mm256_cvtepi16_epi32(
-                                    _mm256_srli_si256(plo, 16)));
+                                    _mm256_extracti128_si256(plo, 1)));
                             acc[4 * q + 2] = _mm256_add_epi32(
                                 acc[4 * q + 2],
-                                _mm256_cvtepi16_epi32(phi));
+                                _mm256_cvtepi16_epi32(
+                                    _mm256_castsi256_si128(phi)));
                             acc[4 * q + 3] = _mm256_add_epi32(
                                 acc[4 * q + 3],
                                 _mm256_cvtepi16_epi32(
-                                    _mm256_srli_si256(phi, 16)));
+                                    _mm256_extracti128_si256(phi, 1)));
                         }
                         /* scalar tail: up to 31 int8 elements, exact */
                         for (tail = tail0; tail < j_span; tail++) {

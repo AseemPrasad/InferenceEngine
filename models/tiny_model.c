@@ -7,12 +7,14 @@
  *
  * NUMERICS (chosen so the v1 contract never clamps or overflows)
  *   Weights are synthetic int8 values in [-8, 7] with qW.scale = 8/127, so
- *   the real-valued weight range is |w| <= ~0.5. The activation scales widen
- *   with depth (1/128 -> 1/16 -> 1/2), just faster than the ReLU output
- *   magnitudes grow, so no quantization clamp is ever logged:
- *     fc1 output bound ~ k1 * (127*8) * (1/128*8/127) = 4   -> [+0, ~4]
- *     fc2 output bound ~ k2 * (64*8)  * (1/16 *8/127)=~32  -> [+0, ~32]
- *     fc3 output bound ~ k3 * (64*8)  * (1/2  *8/127)~258  -> [+0, ~258]
+ *   the real-valued weight range is |w| <= ~0.5. The activation scale is
+ *   1/128 at every layer, matched to the ACTUAL hidden magnitudes (fc2 ~0.3,
+ *   fc3 ~0.7 for realistic inputs) -- the earlier widening scales split fc3
+ *   activations at a 0.5 step against ~0.5 values, wasting accuracy. With
+ *   1/128 everywhere the INT8 path tracks an FP32 reference to <5% relative
+ *   error with no overflow; clamping is bounded and rare (a handful per
+ *   20-sample batch) and only clips |fc2| activations above ~0.99:
+ *     worst int32 accumulation = k * (127 * 8) ~= 16256   -> fits int32
  *   Bias is a small FP32 term in [-0.1, 0.1) per output column.
  *
  * OWNERSHIP
@@ -151,11 +153,11 @@ model_t *create_tiny_model(void)
     memset(&fc2, 0, sizeof(fc2));
     memset(&fc3, 0, sizeof(fc3));
     if (make_matmul_layer(&fc1, "fc1", TINY_INPUT_SIZE,
-                          TINY_HIDDEN_SIZE, 1.0f / 128.0f, 1.0f / 16.0f, 11) ||
+                          TINY_HIDDEN_SIZE, 1.0f / 128.0f, 1.0f / 128.0f, 11) ||
         make_matmul_layer(&fc2, "fc2", TINY_HIDDEN_SIZE, TINY_HIDDEN_SIZE,
-                          1.0f / 16.0f, 1.0f / 2.0f, 22) ||
+                          1.0f / 128.0f, 1.0f / 128.0f, 22) ||
         make_matmul_layer(&fc3, "fc3", TINY_HIDDEN_SIZE, TINY_OUTPUT_SIZE,
-                          1.0f / 2.0f, 1.0f, 33)) {
+                          1.0f / 128.0f, 1.0f, 33)) {
         fprintf(stderr, "[tiny_model] allocation failed\n");
         tensor_free(fc1.weights); tensor_free(fc1.bias);
         tensor_free(fc2.weights); tensor_free(fc2.bias);

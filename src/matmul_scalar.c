@@ -169,9 +169,15 @@ int matmul_fp32_scalar(tensor_t *A, tensor_t *B, tensor_t *C,
 
             idx_c[0] = i;
             idx_c[1] = j;
-            tensor_set_f32(C, idx_c,
-                           (float)(alpha * sum +
-                                   beta * (double)tensor_get_f32(C, idx_c)));
+            if (beta == 0.0) {
+                /* pure-output GEMM: never read C back (keeps the result
+                 * value-defined for memory checkers) */
+                tensor_set_f32(C, idx_c, (float)(alpha * sum));
+            } else {
+                tensor_set_f32(C, idx_c,
+                               (float)(alpha * sum +
+                                       beta * (double)tensor_get_f32(C, idx_c)));
+            }
         }
     }
     return 0;

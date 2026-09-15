@@ -231,6 +231,25 @@ ie_configure_target(inference_benchmark)
 target_link_libraries(inference_benchmark PRIVATE
     ie_model ie_matmul ie_platform ie_tensor)
 
+# ---- all-validation harness (correctness + memory + perf-regression) --------
+# The Phase 9 gate (see tests/test_all_correctness.c for the tool run matrix:
+# valgrind / ASan+UBSan / TSan stay outside ctest, invoked with IE_MEMCHECK).
+add_executable(test_all_correctness tests/test_all_correctness.c
+               models/tiny_model.c)
+ie_configure_target(test_all_correctness)
+target_compile_definitions(test_all_correctness PRIVATE
+    IE_AVX2_BUILD=${IE_AVX2_BUILD})
+if(CMAKE_USE_PTHREADS_INIT)
+    target_compile_definitions(test_all_correctness PRIVATE IE_HAVE_THREADED=1)
+    target_link_libraries(test_all_correctness PRIVATE
+        ie_matmul ie_matmul_threaded ie_model ie_platform ie_quantize ie_tensor
+        Threads::Threads)
+else()
+    target_compile_definitions(test_all_correctness PRIVATE IE_HAVE_THREADED=0)
+    target_link_libraries(test_all_correctness PRIVATE
+        ie_matmul ie_model ie_platform ie_quantize ie_tensor)
+endif()
+
 # ---- thread pool + multithreaded blocked matmul (requires pthreads) --------
 if(CMAKE_USE_PTHREADS_INIT)
     add_library(ie_threadpool STATIC src/thread_pool.c)

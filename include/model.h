@@ -81,9 +81,9 @@
 #include "layer.h"
 
 typedef struct {
-    layer_t *layers;              /* array of exactly num_layers slots; empty
-                                     slots are NULL until filled in order by
-                                     model_add_layer() (owned)               */
+    layer_t **layers;             /* array of exactly num_layers slot pointers;
+                                     empty slots are NULL until filled in order
+                                     by model_add_layer() (owned)             */
     int num_layers;               /* fixed capacity == array length          */
     tensor_t **layer_outputs;     /* per-layer FP32 activation cache, indexed
                                      by layer position; allocated on the first

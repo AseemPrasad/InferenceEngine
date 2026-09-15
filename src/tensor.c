@@ -217,7 +217,7 @@ static int tensor_index_to_elem(const tensor_t *t, const int *indices, size_t *o
 /* allocation / free                                                   */
 /* ------------------------------------------------------------------ */
 
-tensor_t *tensor_create(int dtype, int ndim, int *shape)
+tensor_t *tensor_create(int dtype, int ndim, const int *shape)
 {
     tensor_t *t;
     uint64_t nbytes;
@@ -255,7 +255,7 @@ tensor_t *tensor_create(int dtype, int ndim, int *shape)
     return t;
 }
 
-tensor_t *tensor_create_aligned(int dtype, int ndim, int *shape, int alignment)
+tensor_t *tensor_create_aligned(int dtype, int ndim, const int *shape, int alignment)
 {
     tensor_t *t;
     uint64_t nbytes;

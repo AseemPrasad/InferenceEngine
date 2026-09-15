@@ -61,7 +61,7 @@ typedef struct {
  * (no alignment guarantee; aligned == 0). Returns NULL on invalid
  * dtype/ndim/shape, integer overflow, or allocation failure.
  */
-tensor_t *tensor_create(int dtype, int ndim, int *shape);
+tensor_t *tensor_create(int dtype, int ndim, const int *shape);
 
 /*
  * tensor_create_aligned - like tensor_create but with aligned element
@@ -71,7 +71,7 @@ tensor_t *tensor_create(int dtype, int ndim, int *shape);
  * the case for alignment >= 64). Falls back to tensor_create() (with a
  * warning) if the aligned allocator is unavailable or fails.
  */
-tensor_t *tensor_create_aligned(int dtype, int ndim, int *shape, int alignment);
+tensor_t *tensor_create_aligned(int dtype, int ndim, const int *shape, int alignment);
 
 /*
  * tensor_free - release `data` when owner==1, set data == NULL, then
@@ -95,7 +95,7 @@ void tensor_print_shape(tensor_t *t, const char *name);
  *   - the `aligned` flag agrees with the actual pointer
  * Returns 0 otherwise (never crashes, even on garbage input).
  */
-int tensor_validate(tensor_t *t);
+int tensor_validate(const tensor_t *t);
 
 /*
  * Element accessors. `indices` must point to ndim values. Every access is

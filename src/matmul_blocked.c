@@ -259,6 +259,7 @@ int matmul_int8_blocked_rows(tensor_t *A, tensor_t *B, tensor_t *C_out,
 #endif
 
     (void)qC_in; /* reserved; unused in v1 */
+    (void)m;     /* row count is consumed by the caller-driven tiling */
 
     if (row_start >= row_end) {
         return 0; /* nothing to do (e.g. a thread with 0 rows) */
