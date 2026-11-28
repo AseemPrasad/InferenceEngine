@@ -50,47 +50,66 @@ COLLISION_SYMBOLS = [
 def bundle():
     os.makedirs("dist", exist_ok=True)
     
-    # 1. Bundle ie.h
-    with open("dist/ie.h", "w", encoding="utf-8") as out:
-        out.write("/*\n * InferenceEngine Single-Header Distribution (ie.h)\n")
-        out.write(" * Zero-dependency, bit-exact INT8 inference and GEMM engine in C99.\n */\n\n")
-        out.write("#ifndef IE_AMALGAMATED_H\n#define IE_AMALGAMATED_H\n\n")
-        
-        for h in HEADERS:
-            if not os.path.exists(h):
-                continue
-            out.write(f"\n/* --- Begin {h} --- */\n")
-            with open(h, "r", encoding="utf-8") as f:
-                for line in f:
-                    if re.match(r'^\s*#\s*include\s*["<](tensor|quantization|matmul|layer|model|inference|cpu_features|thread_pool|ie_timer|tiny_model)\.h[">]', line):
-                        continue
-                    out.write(line)
-            out.write(f"\n/* --- End {h} --- */\n")
-            
-        out.write("\n#endif /* IE_AMALGAMATED_H */\n")
-        
-    print("[amalgamate] Generated dist/ie.h")
+    # 1. Prepare header text
+    header_lines = []
+    for h in HEADERS:
+        if not os.path.exists(h):
+            continue
+        header_lines.append(f"\n/* --- Begin {h} --- */\n")
+        with open(h, "r", encoding="utf-8") as f:
+            for line in f:
+                if re.match(r'^\s*#\s*include\s*["<](tensor|quantization|matmul|layer|model|inference|cpu_features|thread_pool|ie_timer|tiny_model)\.h[">]', line):
+                    continue
+                header_lines.append(line)
+        header_lines.append(f"\n/* --- End {h} --- */\n")
+    header_content = "".join(header_lines)
 
-    # 2. Bundle ie.c
+    # 2. Prepare implementation text
+    impl_lines = []
+    for s, prefix in SOURCES:
+        if not os.path.exists(s):
+            continue
+        impl_lines.append(f"\n/* --- Begin {s} --- */\n")
+        with open(s, "r", encoding="utf-8") as f:
+            content = f.read()
+            # Strip local header includes
+            content = re.sub(r'^\s*#\s*include\s*["<](tensor|quantization|matmul|layer|model|inference|cpu_features|thread_pool|ie_timer|tiny_model)\.h[">]', '', content, flags=re.MULTILINE)
+            # Namespace collision static helpers
+            for sym in COLLISION_SYMBOLS:
+                content = re.sub(r'\b' + sym + r'\b', f"{prefix}_{sym}", content)
+            impl_lines.append(content)
+        impl_lines.append(f"\n/* --- End {s} --- */\n")
+    impl_content = "".join(impl_lines)
+
+    # 3. Write true STB-style single header dist/ie.h
+    with open("dist/ie.h", "w", encoding="utf-8") as out:
+        out.write("/*\n * InferenceEngine - Single-Header Distribution (ie.h)\n")
+        out.write(" * Zero-dependency, bit-exact INT8 inference and GEMM engine in C99.\n")
+        out.write(" *\n")
+        out.write(" * USAGE:\n")
+        out.write(" *   In exactly ONE C or C++ source file, define IE_IMPLEMENTATION before including:\n")
+        out.write(" *      #define IE_IMPLEMENTATION\n")
+        out.write(" *      #include \"ie.h\"\n")
+        out.write(" *   In all other files, simply include:\n")
+        out.write(" *      #include \"ie.h\"\n")
+        out.write(" */\n\n")
+        out.write("#ifndef IE_AMALGAMATED_H\n#define IE_AMALGAMATED_H\n\n")
+        out.write(header_content)
+        out.write("\n#endif /* IE_AMALGAMATED_H */\n\n")
+        out.write("#ifdef IE_IMPLEMENTATION\n")
+        out.write("#ifndef IE_AMALGAMATED_C\n")
+        out.write("#define IE_AMALGAMATED_C\n\n")
+        out.write(impl_content)
+        out.write("\n#endif /* IE_AMALGAMATED_C */\n")
+        out.write("#endif /* IE_IMPLEMENTATION */\n")
+    print("[amalgamate] Generated STB-style dist/ie.h")
+
+    # 4. Write traditional dist/ie.c for multi-file workflows
     with open("dist/ie.c", "w", encoding="utf-8") as out:
-        out.write("/*\n * InferenceEngine Single-Source Distribution (ie.c)\n")
-        out.write(" * Zero-dependency C99 implementation.\n */\n\n")
-        out.write('#include "ie.h"\n\n')
-        
-        for s, prefix in SOURCES:
-            if not os.path.exists(s):
-                continue
-            out.write(f"\n/* --- Begin {s} --- */\n")
-            with open(s, "r", encoding="utf-8") as f:
-                content = f.read()
-                # Strip local header includes
-                content = re.sub(r'^\s*#\s*include\s*["<](tensor|quantization|matmul|layer|model|inference|cpu_features|thread_pool|ie_timer|tiny_model)\.h[">]', '', content, flags=re.MULTILINE)
-                # Namespace collision static helpers
-                for sym in COLLISION_SYMBOLS:
-                    content = re.sub(r'\b' + sym + r'\b', f"{prefix}_{sym}", content)
-                out.write(content)
-            out.write(f"\n/* --- End {s} --- */\n")
-            
+        out.write("/*\n * InferenceEngine Single-Source Translation Unit (ie.c)\n")
+        out.write(" * Compiles the implementation when not using #define IE_IMPLEMENTATION.\n */\n\n")
+        out.write("#define IE_IMPLEMENTATION\n")
+        out.write('#include "ie.h"\n')
     print("[amalgamate] Generated dist/ie.c")
 
 if __name__ == "__main__":
