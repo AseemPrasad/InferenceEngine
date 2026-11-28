@@ -148,6 +148,17 @@ int  matmul_int8_avx2(tensor_t *A, tensor_t *B, tensor_t *C_out,
                       gemm_config_t config);
 
 /*
+ * matmul_int8_neon - ARM NEON vector sibling of matmul_int8_blocked().
+ * Same contract and numerics; bit-identical to scalar, blocked, and AVX2.
+ * Enabled on ARMv8/ARMv9 (NEON / DotProd); falls back to blocked on other targets.
+ */
+int  matmul_int8_neon(tensor_t *A, tensor_t *B, tensor_t *C_out,
+                      quantization_params_t *qA, quantization_params_t *qB,
+                      quantization_params_t *qC_in,
+                      quantization_params_t *qC_out,
+                      gemm_config_t config);
+
+/*
  * matmul_int8_blocked_rows - row-parameterized blocked GEMM (internal).
  *
  * Computes rows [row_start, row_end) of C = Aq @ Bq using the same

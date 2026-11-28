@@ -257,3 +257,420 @@ int model_print_summary(model_t *m)
     }
     return 0;
 }
+
+/* FNV-1a 32-bit hash */
+static uint32_t fnv1a_update(uint32_t hash, const void *data, size_t len)
+{
+    const uint8_t *p = (const uint8_t *)data;
+    size_t i;
+    for (i = 0; i < len; i++) {
+        hash ^= (uint32_t)p[i];
+        hash *= 16777619u;
+    }
+    return hash;
+}
+
+static int write_bytes(FILE *f, const void *data, size_t len, uint32_t *hash)
+{
+    if (fwrite(data, 1, len, f) != len) {
+        return -1;
+    }
+    if (hash != NULL) {
+        *hash = fnv1a_update(*hash, data, len);
+    }
+    return 0;
+}
+
+static int write_u32(FILE *f, uint32_t val, uint32_t *hash)
+{
+    return write_bytes(f, &val, sizeof(val), hash);
+}
+
+static int write_i32(FILE *f, int32_t val, uint32_t *hash)
+{
+    return write_bytes(f, &val, sizeof(val), hash);
+}
+
+static int write_f32(FILE *f, float val, uint32_t *hash)
+{
+    return write_bytes(f, &val, sizeof(val), hash);
+}
+
+static int write_str(FILE *f, const char *s, uint32_t *hash)
+{
+    uint32_t len = s != NULL ? (uint32_t)strlen(s) : 0u;
+    if (write_u32(f, len, hash) != 0) {
+        return -1;
+    }
+    if (len > 0) {
+        return write_bytes(f, s, len, hash);
+    }
+    return 0;
+}
+
+static int write_qparams(FILE *f, const quantization_params_t *q, uint32_t *hash)
+{
+    if (write_f32(f, q->scale, hash) != 0 ||
+        write_i32(f, q->zero_point, hash) != 0 ||
+        write_i32(f, q->scheme, hash) != 0 ||
+        write_f32(f, q->min_val, hash) != 0 ||
+        write_f32(f, q->max_val, hash) != 0 ||
+        write_f32(f, q->calibration_min, hash) != 0 ||
+        write_f32(f, q->calibration_max, hash) != 0) {
+        return -1;
+    }
+    return 0;
+}
+
+static int write_tensor(FILE *f, const tensor_t *t, uint32_t *hash)
+{
+    int32_t shape4[4] = {0, 0, 0, 0};
+    int i;
+    if (t == NULL) {
+        return -1;
+    }
+    for (i = 0; i < t->ndim && i < 4; i++) {
+        shape4[i] = t->shape[i];
+    }
+    if (write_i32(f, (int32_t)t->dtype, hash) != 0 ||
+        write_i32(f, (int32_t)t->ndim, hash) != 0 ||
+        write_bytes(f, shape4, sizeof(shape4), hash) != 0 ||
+        write_u32(f, (uint32_t)t->nbytes, hash) != 0 ||
+        write_bytes(f, t->data, t->nbytes, hash) != 0) {
+        return -1;
+    }
+    return 0;
+}
+
+int model_save_to_binary(model_t *m, const char *filepath)
+{
+    FILE *f;
+    uint32_t hash = 2166136261u; /* FNV-1a 32-bit offset basis */
+    uint32_t version = 1u;
+    int i;
+
+    if (m == NULL || filepath == NULL) {
+        return -1;
+    }
+
+    f = fopen(filepath, "wb");
+    if (f == NULL) {
+        return -2;
+    }
+
+    /* Magic 4 bytes: "IEMOD" is 5 chars in comment, spec says 4 bytes "IEMOD" or string.
+       Let's check header: "magic 4 bytes IEMOD" -> exactly "IEMO" or 5 bytes "IEMOD".
+       Writing 5 bytes "IEMOD" without hash. */
+    if (fwrite("IEMOD", 1, 5, f) != 5) {
+        fclose(f);
+        return -2;
+    }
+
+    /* Hash starts from version up to the end of last layer record */
+    if (write_u32(f, version, &hash) != 0 ||
+        write_str(f, m->name, &hash) != 0 ||
+        write_i32(f, m->input_size, &hash) != 0 ||
+        write_i32(f, m->output_size, &hash) != 0 ||
+        write_qparams(f, &m->qInput, &hash) != 0 ||
+        write_i32(f, m->num_layers, &hash) != 0) {
+        fclose(f);
+        return -2;
+    }
+
+    for (i = 0; i < m->num_layers; i++) {
+        layer_t *l = m->layers[i];
+        uint32_t has_bias;
+        if (l == NULL) {
+            fclose(f);
+            return -2;
+        }
+        has_bias = (l->bias != NULL) ? 1u : 0u;
+
+        if (write_i32(f, l->layer_type, &hash) != 0 ||
+            write_str(f, l->name, &hash) != 0 ||
+            write_i32(f, l->m, &hash) != 0 ||
+            write_i32(f, l->n, &hash) != 0 ||
+            write_i32(f, l->k, &hash) != 0 ||
+            write_qparams(f, &l->qW, &hash) != 0 ||
+            write_qparams(f, &l->qB, &hash) != 0 ||
+            write_qparams(f, &l->qA_in, &hash) != 0 ||
+            write_qparams(f, &l->qA_out, &hash) != 0 ||
+            write_u32(f, has_bias, &hash) != 0) {
+            fclose(f);
+            return -2;
+        }
+
+        if (l->layer_type == LAYER_MATMUL) {
+            if (write_tensor(f, l->weights, &hash) != 0) {
+                fclose(f);
+                return -2;
+            }
+            if (has_bias && write_tensor(f, l->bias, &hash) != 0) {
+                fclose(f);
+                return -2;
+            }
+        }
+    }
+
+    /* Write trailer hash (not included in hash calculation) */
+    if (fwrite(&hash, 1, sizeof(hash), f) != sizeof(hash)) {
+        fclose(f);
+        return -2;
+    }
+
+    fclose(f);
+    return 0;
+}
+
+static int read_bytes(FILE *f, void *data, size_t len, uint32_t *hash)
+{
+    if (fread(data, 1, len, f) != len) {
+        return -1;
+    }
+    if (hash != NULL) {
+        *hash = fnv1a_update(*hash, data, len);
+    }
+    return 0;
+}
+
+static int read_u32(FILE *f, uint32_t *val, uint32_t *hash)
+{
+    return read_bytes(f, val, sizeof(*val), hash);
+}
+
+static int read_i32(FILE *f, int32_t *val, uint32_t *hash)
+{
+    return read_bytes(f, val, sizeof(*val), hash);
+}
+
+static int read_f32(FILE *f, float *val, uint32_t *hash)
+{
+    return read_bytes(f, val, sizeof(*val), hash);
+}
+
+static char *read_str(FILE *f, uint32_t *hash)
+{
+    uint32_t len = 0;
+    char *s;
+    if (read_u32(f, &len, hash) != 0) {
+        return NULL;
+    }
+    if (len == 0) {
+        return NULL;
+    }
+    if (len > 1048576) { /* 1 MB sanity check */
+        return NULL;
+    }
+    s = (char *)malloc((size_t)len + 1);
+    if (s == NULL) {
+        return NULL;
+    }
+    if (read_bytes(f, s, len, hash) != 0) {
+        free(s);
+        return NULL;
+    }
+    s[len] = '\0';
+    return s;
+}
+
+static int read_qparams(FILE *f, quantization_params_t *q, uint32_t *hash)
+{
+    int32_t zero_point = 0, scheme = 0;
+    if (read_f32(f, &q->scale, hash) != 0 ||
+        read_i32(f, &zero_point, hash) != 0 ||
+        read_i32(f, &scheme, hash) != 0 ||
+        read_f32(f, &q->min_val, hash) != 0 ||
+        read_f32(f, &q->max_val, hash) != 0 ||
+        read_f32(f, &q->calibration_min, hash) != 0 ||
+        read_f32(f, &q->calibration_max, hash) != 0) {
+        return -1;
+    }
+    q->zero_point = zero_point;
+    q->scheme = (int)scheme;
+    return 0;
+}
+
+static tensor_t *read_tensor(FILE *f, uint32_t *hash)
+{
+    int32_t dtype = 0, ndim = 0;
+    int32_t shape4[4] = {0};
+    uint32_t nbytes = 0;
+    tensor_t *t;
+    int shape[4];
+    int i;
+
+    if (read_i32(f, &dtype, hash) != 0 ||
+        read_i32(f, &ndim, hash) != 0 ||
+        read_bytes(f, shape4, sizeof(shape4), hash) != 0 ||
+        read_u32(f, &nbytes, hash) != 0) {
+        return NULL;
+    }
+
+    if (ndim < 1 || ndim > 4) {
+        return NULL;
+    }
+    for (i = 0; i < ndim; i++) {
+        shape[i] = (int)shape4[i];
+    }
+
+    t = tensor_create((int)dtype, (int)ndim, shape);
+    if (t == NULL) {
+        return NULL;
+    }
+    if ((uint32_t)t->nbytes != nbytes) {
+        tensor_free(t);
+        return NULL;
+    }
+
+    if (read_bytes(f, t->data, t->nbytes, hash) != 0) {
+        tensor_free(t);
+        return NULL;
+    }
+
+    return t;
+}
+
+model_t *model_load_from_binary(const char *filepath)
+{
+    FILE *f;
+    char magic[5];
+    uint32_t hash = 2166136261u;
+    uint32_t version = 0;
+    char *model_name = NULL;
+    int32_t input_size = 0, output_size = 0, num_layers = 0;
+    quantization_params_t qInput;
+    model_t *m = NULL;
+    int i;
+    uint32_t expected_hash = 0;
+
+    if (filepath == NULL) {
+        return NULL;
+    }
+    f = fopen(filepath, "rb");
+    if (f == NULL) {
+        return NULL;
+    }
+
+    if (fread(magic, 1, 5, f) != 5 || memcmp(magic, "IEMOD", 5) != 0) {
+        fprintf(stderr, "[model_load] invalid magic header\n");
+        fclose(f);
+        return NULL;
+    }
+
+    if (read_u32(f, &version, &hash) != 0 || version != 1u) {
+        fprintf(stderr, "[model_load] unsupported version %u\n", version);
+        fclose(f);
+        return NULL;
+    }
+
+    model_name = read_str(f, &hash);
+    if (read_i32(f, &input_size, &hash) != 0 ||
+        read_i32(f, &output_size, &hash) != 0 ||
+        read_qparams(f, &qInput, &hash) != 0 ||
+        read_i32(f, &num_layers, &hash) != 0 ||
+        num_layers < 1) {
+        free(model_name);
+        fclose(f);
+        return NULL;
+    }
+
+    m = model_create((int)num_layers);
+    if (m == NULL) {
+        free(model_name);
+        fclose(f);
+        return NULL;
+    }
+    m->name = model_name;
+    m->input_size = (int)input_size;
+    m->output_size = (int)output_size;
+    m->qInput = qInput;
+
+    for (i = 0; i < num_layers; i++) {
+        layer_t l;
+        int32_t layer_type = 0, lm = 0, ln = 0, lk = 0;
+        uint32_t has_bias = 0;
+        int rc;
+
+        memset(&l, 0, sizeof(l));
+        if (read_i32(f, &layer_type, &hash) != 0) {
+            model_free(m);
+            fclose(f);
+            return NULL;
+        }
+        l.layer_type = (int)layer_type;
+        l.name = read_str(f, &hash);
+
+        if (read_i32(f, &lm, &hash) != 0 ||
+            read_i32(f, &ln, &hash) != 0 ||
+            read_i32(f, &lk, &hash) != 0 ||
+            read_qparams(f, &l.qW, &hash) != 0 ||
+            read_qparams(f, &l.qB, &hash) != 0 ||
+            read_qparams(f, &l.qA_in, &hash) != 0 ||
+            read_qparams(f, &l.qA_out, &hash) != 0 ||
+            read_u32(f, &has_bias, &hash) != 0) {
+            free(l.name);
+            model_free(m);
+            fclose(f);
+            return NULL;
+        }
+        l.m = (int)lm;
+        l.n = (int)ln;
+        l.k = (int)lk;
+
+        if (l.layer_type == LAYER_MATMUL) {
+            l.weights = read_tensor(f, &hash);
+            if (l.weights == NULL) {
+                free(l.name);
+                model_free(m);
+                fclose(f);
+                return NULL;
+            }
+            if (has_bias) {
+                l.bias = read_tensor(f, &hash);
+                if (l.bias == NULL) {
+                    tensor_free(l.weights);
+                    free(l.name);
+                    model_free(m);
+                    fclose(f);
+                    return NULL;
+                }
+            }
+        }
+
+        rc = model_add_layer(m, &l);
+        if (l.name != NULL) {
+            free(l.name);
+        }
+        if (l.weights != NULL) {
+            tensor_free(l.weights);
+        }
+        if (l.bias != NULL) {
+            tensor_free(l.bias);
+        }
+
+        if (rc != 0) {
+            fprintf(stderr, "[model_load] model_add_layer failed (rc=%d)\n", rc);
+            model_free(m);
+            fclose(f);
+            return NULL;
+        }
+    }
+
+    if (fread(&expected_hash, 1, sizeof(expected_hash), f) != sizeof(expected_hash)) {
+        fprintf(stderr, "[model_load] truncated file, missing hash trailer\n");
+        model_free(m);
+        fclose(f);
+        return NULL;
+    }
+
+    if (expected_hash != hash) {
+        fprintf(stderr, "[model_load] FNV-1a checksum mismatch (got %u, expected %u)\n",
+                hash, expected_hash);
+        model_free(m);
+        fclose(f);
+        return NULL;
+    }
+
+    fclose(f);
+    return m;
+}

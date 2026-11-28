@@ -132,6 +132,23 @@ int model_add_layer(model_t *m, layer_t *layer);
 int model_infer(model_t *m, tensor_t *input, tensor_t *output, int num_threads);
 
 /*
+ * model_get_workspace_size - calculate the scratch memory (in bytes) needed
+ * to run inference on `m` with zero heap allocations.
+ * `batch_size` is the activation row count (1 for 1-D or single-item batch).
+ * Returns byte count, or 0 on error.
+ */
+size_t model_get_workspace_size(const model_t *m, int batch_size);
+
+/*
+ * model_infer_workspace - zero-heap-allocation inference path.
+ * Uses caller-allocated memory `workspace` of at least `workspace_size` bytes
+ * (queried via model_get_workspace_size). Guaranteed to never call malloc/free
+ * during execution. Returns 0 on success.
+ */
+int model_infer_workspace(model_t *m, tensor_t *input, tensor_t *output,
+                          void *workspace, size_t workspace_size, int num_threads);
+
+/*
  * model_print_summary - one line per layer: type, name, m/n/k, per-output
  * bytes, and per-layer quantization scale/zero-point; plus model totals.
  * Returns 0 on success, -1 on a NULL model.

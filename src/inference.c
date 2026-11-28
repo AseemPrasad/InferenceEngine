@@ -348,3 +348,218 @@ fail:
     tensor_free(promoted);
     return rc;
 }
+
+size_t model_get_workspace_size(const model_t *m, int batch_size)
+{
+    int max_dim = 0;
+    int max_i8 = 0;
+    int i;
+    size_t total = 0;
+
+    if (m == NULL || batch_size < 1) {
+        return 0;
+    }
+
+    max_dim = m->input_size > m->output_size ? m->input_size : m->output_size;
+
+    for (i = 0; i < m->num_layers; i++) {
+        layer_t *l = m->layers[i];
+        if (l == NULL) {
+            continue;
+        }
+        if (l->layer_type == LAYER_MATMUL) {
+            if (l->k > max_dim) {
+                max_dim = l->k;
+            }
+            if (l->n > max_dim) {
+                max_dim = l->n;
+            }
+            if (l->k > max_i8) {
+                max_i8 = l->k;
+            }
+        }
+    }
+
+    /* Double buffering for FP32 ping-pong activations + 1 transient INT8 buffer */
+    total = (size_t)batch_size * (size_t)max_dim * sizeof(float) * 2; /* 2 FP32 buffers */
+    total += (size_t)batch_size * (size_t)max_i8 * sizeof(int8_t);     /* INT8 input buffer */
+    total += 512; /* alignment padding */
+
+    return total;
+}
+
+int model_infer_workspace(model_t *m, tensor_t *input, tensor_t *output,
+                          void *workspace, size_t workspace_size, int num_threads)
+{
+    uint8_t *wptr = (uint8_t *)workspace;
+    size_t needed;
+    int in_rows, in_cols;
+    int max_dim = 0;
+    int max_i8 = 0;
+    int i;
+    tensor_t t_buf[2];
+    tensor_t t_i8;
+    tensor_t *current_act;
+    int cur_idx = 0;
+    size_t buf_slot_bytes;
+    uint8_t *buf0_ptr;
+    uint8_t *buf1_ptr;
+    uint8_t *int8_ptr;
+
+    if (m == NULL || input == NULL || output == NULL || workspace == NULL) {
+        return -1;
+    }
+    if (!act_rows_cols(input, &in_rows, &in_cols)) {
+        return -1;
+    }
+    if (in_cols != m->input_size) {
+        return -1;
+    }
+
+    needed = model_get_workspace_size(m, in_rows);
+    if (workspace_size < needed) {
+        MODEL_WARN("workspace too small: got %zu, need %zu\n", workspace_size, needed);
+        return -2;
+    }
+
+    max_dim = m->input_size > m->output_size ? m->input_size : m->output_size;
+    for (i = 0; i < m->num_layers; i++) {
+        layer_t *l = m->layers[i];
+        if (l != NULL && l->layer_type == LAYER_MATMUL) {
+            if (l->k > max_dim) max_dim = l->k;
+            if (l->n > max_dim) max_dim = l->n;
+            if (l->k > max_i8) max_i8 = l->k;
+        }
+    }
+
+    /* Align wptr to 64 bytes */
+    {
+        uintptr_t addr = (uintptr_t)wptr;
+        uintptr_t aligned_addr = (addr + 63) & ~(uintptr_t)63;
+        wptr = (uint8_t *)aligned_addr;
+    }
+
+    buf_slot_bytes = ((size_t)in_rows * (size_t)max_dim * sizeof(float) + 63) & ~(size_t)63;
+    buf0_ptr = wptr;
+    buf1_ptr = buf0_ptr + buf_slot_bytes;
+    int8_ptr = buf1_ptr + buf_slot_bytes;
+
+    /* Initialize static buffer views */
+    memset(t_buf, 0, sizeof(t_buf));
+    memset(&t_i8, 0, sizeof(t_i8));
+
+    t_buf[0].dtype = DTYPE_FLOAT32;
+    t_buf[0].ndim = 2;
+    t_buf[0].shape[0] = in_rows;
+    t_buf[0].shape[1] = in_cols;
+    t_buf[0].strides[1] = sizeof(float);
+    t_buf[0].strides[0] = (int64_t)in_cols * sizeof(float);
+    t_buf[0].nbytes = (size_t)in_rows * (size_t)in_cols * sizeof(float);
+    t_buf[0].owner = 0;
+    t_buf[0].data = buf0_ptr;
+
+    t_buf[1].dtype = DTYPE_FLOAT32;
+    t_buf[1].ndim = 2;
+    t_buf[1].owner = 0;
+    t_buf[1].data = buf1_ptr;
+
+    /* Copy initial input into buffer 0 */
+    memcpy(t_buf[0].data, input->data, (size_t)in_rows * (size_t)in_cols * sizeof(float));
+    current_act = &t_buf[0];
+    cur_idx = 0;
+
+    for (i = 0; i < m->num_layers; i++) {
+        layer_t *l = m->layers[i];
+        tensor_t *next_act;
+        int next_idx;
+        int rc;
+
+        if (l == NULL) {
+            break;
+        }
+
+        next_idx = 1 - cur_idx;
+        next_act = &t_buf[next_idx];
+
+        if (l->layer_type == LAYER_MATMUL) {
+            gemm_config_t cfg;
+
+            /* Setup next FP32 activation buffer */
+            next_act->shape[0] = in_rows;
+            next_act->shape[1] = l->n;
+            next_act->strides[1] = sizeof(float);
+            next_act->strides[0] = (int64_t)l->n * sizeof(float);
+            next_act->nbytes = (size_t)in_rows * (size_t)l->n * sizeof(float);
+
+            /* Setup INT8 input memory arena */
+            t_i8.dtype = DTYPE_INT8;
+            t_i8.ndim = 2;
+            t_i8.shape[0] = in_rows;
+            t_i8.shape[1] = l->k;
+            t_i8.strides[1] = sizeof(int8_t);
+            t_i8.strides[0] = (int64_t)l->k * sizeof(int8_t);
+            t_i8.nbytes = (size_t)in_rows * (size_t)l->k * sizeof(int8_t);
+            t_i8.owner = 0;
+            t_i8.data = int8_ptr;
+
+            rc = quantize_tensor_f32_to_int8(current_act, &t_i8, &l->qA_in);
+            if (rc < 0) {
+                return -2;
+            }
+
+            memset(&cfg, 0, sizeof(cfg));
+            cfg.m = in_rows;
+            cfg.n = l->n;
+            cfg.k = l->k;
+            cfg.alpha = 1.0f;
+            cfg.beta = 0.0f;
+            cfg.num_threads = num_threads;
+
+            if (num_threads > 1) {
+                rc = matmul_int8_blocked_threaded(&t_i8, l->weights, next_act,
+                                                  &l->qA_in, &l->qW, NULL,
+                                                  &l->qA_out, cfg);
+            } else {
+                rc = matmul_int8_avx2(&t_i8, l->weights, next_act,
+                                     &l->qA_in, &l->qW, NULL,
+                                     &l->qA_out, cfg);
+            }
+            if (rc != 0) {
+                return rc;
+            }
+
+            /* Add bias if present */
+            if (l->bias != NULL) {
+                float *pf = (float *)next_act->data;
+                int j, r;
+                for (j = 0; j < l->n; j++) {
+                    int idx[1] = {j};
+                    float b = tensor_get_f32(l->bias, idx);
+                    for (r = 0; r < in_rows; r++) {
+                        pf[r * l->n + j] += b;
+                    }
+                }
+            }
+
+            current_act = next_act;
+            cur_idx = next_idx;
+        } else if (l->layer_type == LAYER_RELU) {
+            float *p = (float *)current_act->data;
+            size_t count = (size_t)in_rows * (size_t)current_act->shape[1];
+            size_t j;
+            for (j = 0; j < count; j++) {
+                if (p[j] < 0.0f) {
+                    p[j] = 0.0f;
+                }
+            }
+        } else if (l->layer_type == LAYER_OUTPUT) {
+            break;
+        }
+    }
+
+    /* Copy final result to output */
+    memcpy(output->data, current_act->data,
+           (size_t)in_rows * (size_t)m->output_size * sizeof(float));
+
+    return 0;
+}

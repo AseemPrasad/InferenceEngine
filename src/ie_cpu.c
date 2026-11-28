@@ -170,15 +170,15 @@ static void win_topo(ie_cpu_topo_t *topo)
         while (p < end) {
             PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX item =
                 (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)p;
-            DWORD step = item->Header.Size;
+            DWORD step = item->Size;
             if (step == 0U) {
                 break;
             }
-            if (item->Header.Relationship == RelationProcessorCore) {
+            if (item->Relationship == RelationProcessorCore) {
                 topo->physical_cores++;
-            } else if (item->Header.Relationship == RelationCache) {
-                CACHE_DESCRIPTOR *c = &item->Cache.Cache;
-                long bytes = (long)c->Size;
+            } else if (item->Relationship == RelationCache) {
+                PCACHE_RELATIONSHIP c = &item->Cache;
+                long bytes = (long)c->CacheSize;
                 if (c->Level == 1 && bytes > topo->l1_bytes) {
                     topo->l1_bytes = bytes;
                 } else if (c->Level == 2 && bytes > topo->l2_bytes) {
