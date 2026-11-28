@@ -47,7 +47,7 @@ COLLISION_SYMBOLS = [
     "aligned_scratch", "dup_str", "I8_WARN", "MODEL_WARN"
 ]
 
-def bundle():
+def bundle(check_only=False):
     os.makedirs("dist", exist_ok=True)
     
     # 1. Prepare header text
@@ -81,36 +81,67 @@ def bundle():
         impl_lines.append(f"\n/* --- End {s} --- */\n")
     impl_content = "".join(impl_lines)
 
-    # 3. Write true STB-style single header dist/ie.h
+    # 3. Generate content for dist/ie.h
+    new_header = (
+        "/*\n * InferenceEngine - Single-Header Distribution (ie.h)\n"
+        " * Zero-dependency, bit-exact INT8 inference and GEMM engine in C99.\n"
+        " *\n"
+        " * USAGE:\n"
+        " *   In exactly ONE C or C++ source file, define IE_IMPLEMENTATION before including:\n"
+        " *      #define IE_IMPLEMENTATION\n"
+        " *      #include \"ie.h\"\n"
+        " *   In all other files, simply include:\n"
+        " *      #include \"ie.h\"\n"
+        " */\n\n"
+        "#ifndef IE_AMALGAMATED_H\n#define IE_AMALGAMATED_H\n\n"
+        + header_content +
+        "\n#endif /* IE_AMALGAMATED_H */\n\n"
+        "#ifdef IE_IMPLEMENTATION\n"
+        "#ifndef IE_AMALGAMATED_C\n"
+        "#define IE_AMALGAMATED_C\n\n"
+        + impl_content +
+        "\n#endif /* IE_AMALGAMATED_C */\n"
+        "#endif /* IE_IMPLEMENTATION */\n"
+    )
+
+    # 4. Generate content for dist/ie.c
+    new_c = (
+        "/*\n * InferenceEngine Single-Source Translation Unit (ie.c)\n"
+        " * Compiles the implementation when not using #define IE_IMPLEMENTATION.\n */\n\n"
+        "#define IE_IMPLEMENTATION\n"
+        '#include "ie.h"\n'
+    )
+
+    if check_only:
+        h_match = False
+        c_match = False
+        if os.path.exists("dist/ie.h"):
+            with open("dist/ie.h", "r", encoding="utf-8") as f:
+                h_match = (f.read() == new_header)
+        if os.path.exists("dist/ie.c"):
+            with open("dist/ie.c", "r", encoding="utf-8") as f:
+                c_match = (f.read() == new_c)
+
+        if h_match and c_match:
+            print("[amalgamate] Verification PASSED: dist/ie.h and dist/ie.c are perfectly in sync.")
+            return True
+        else:
+            print("[amalgamate] ERROR: Amalgamation drift detected! dist/ is out of date with src/ and include/.")
+            print("[amalgamate] Run 'python tools/amalgamate.py' to regenerate distribution files.")
+            return False
+
     with open("dist/ie.h", "w", encoding="utf-8") as out:
-        out.write("/*\n * InferenceEngine - Single-Header Distribution (ie.h)\n")
-        out.write(" * Zero-dependency, bit-exact INT8 inference and GEMM engine in C99.\n")
-        out.write(" *\n")
-        out.write(" * USAGE:\n")
-        out.write(" *   In exactly ONE C or C++ source file, define IE_IMPLEMENTATION before including:\n")
-        out.write(" *      #define IE_IMPLEMENTATION\n")
-        out.write(" *      #include \"ie.h\"\n")
-        out.write(" *   In all other files, simply include:\n")
-        out.write(" *      #include \"ie.h\"\n")
-        out.write(" */\n\n")
-        out.write("#ifndef IE_AMALGAMATED_H\n#define IE_AMALGAMATED_H\n\n")
-        out.write(header_content)
-        out.write("\n#endif /* IE_AMALGAMATED_H */\n\n")
-        out.write("#ifdef IE_IMPLEMENTATION\n")
-        out.write("#ifndef IE_AMALGAMATED_C\n")
-        out.write("#define IE_AMALGAMATED_C\n\n")
-        out.write(impl_content)
-        out.write("\n#endif /* IE_AMALGAMATED_C */\n")
-        out.write("#endif /* IE_IMPLEMENTATION */\n")
+        out.write(new_header)
     print("[amalgamate] Generated STB-style dist/ie.h")
 
-    # 4. Write traditional dist/ie.c for multi-file workflows
     with open("dist/ie.c", "w", encoding="utf-8") as out:
-        out.write("/*\n * InferenceEngine Single-Source Translation Unit (ie.c)\n")
-        out.write(" * Compiles the implementation when not using #define IE_IMPLEMENTATION.\n */\n\n")
-        out.write("#define IE_IMPLEMENTATION\n")
-        out.write('#include "ie.h"\n')
+        out.write(new_c)
     print("[amalgamate] Generated dist/ie.c")
+    return True
 
 if __name__ == "__main__":
-    bundle()
+    import sys
+    check_mode = ("--check" in sys.argv)
+    success = bundle(check_only=check_mode)
+    if check_mode and not success:
+        sys.exit(1)

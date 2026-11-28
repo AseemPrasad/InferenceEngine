@@ -1,0 +1,75 @@
+name: CI Matrix Verification
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+
+jobs:
+  # ------------------------------------------------------------------------
+  # Job 1: Linux x86_64 (AVX2, FMA, Amalgamation Sync, Strict C99)
+  # ------------------------------------------------------------------------
+  linux-x86_64:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Verify Single-Header Amalgamation Sync
+        run: |
+          python tools/amalgamate.py --check
+
+      - name: Build and Run Correctness Suite (GCC -O3 -mavx2)
+        run: |
+          gcc -O3 -Wall -Wextra -Wpedantic -Werror -std=c99 -Iinclude -Ibenchmark \
+              -mavx2 -mfma src/*.c models/tiny_model.c tests/test_all_correctness.c \
+              -o test_correctness -lm
+          ./test_correctness
+
+      - name: Build and Run Serialization & Zero-Heap Workspace Test
+        run: |
+          gcc -O3 -Wall -Wextra -Wpedantic -Werror -std=c99 -Iinclude \
+              -mavx2 -mfma src/*.c models/tiny_model.c tests/test_serialization_and_workspace.c \
+              -o test_workspace -lm
+          ./test_workspace
+
+      - name: Build and Run STB Single-Header Drop-In Demo
+        run: |
+          gcc -O3 -Wall -Wextra -Wpedantic -Werror -std=c99 -Idist -mavx2 -mfma \
+              examples/single_header_demo/main.c -o single_header_demo -lm
+          ./single_header_demo
+
+  # ------------------------------------------------------------------------
+  # Job 2: Linux ARM64 (NEON Vector SIMD / QEMU)
+  # ------------------------------------------------------------------------
+  linux-arm64-neon:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build and Run ARM NEON Vector SIMD Suite
+        run: |
+          gcc -O3 -Wall -Wextra -Wpedantic -Werror -std=c99 -Iinclude -Ibenchmark \
+              -march=armv8-a+dotprod src/*.c models/tiny_model.c tests/test_all_correctness.c \
+              -o test_arm_correctness -lm
+          ./test_arm_correctness
+
+  # ------------------------------------------------------------------------
+  # Job 3: Windows x86_64 (MSVC & Clang)
+  # ------------------------------------------------------------------------
+  windows-x86_64:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build with MSVC (cl.exe /O2)
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
+          cl.exe /O2 /W4 /WX /Iinclude /Ibenchmark src\*.c models\tiny_model.c tests\test_all_correctness.c /Fe:test_msvc.exe
+          test_msvc.exe

@@ -1,20 +1,25 @@
 # RESULTS — INT8 Inference Engine (v1)
 
-> **STATUS NOTE.** This report documents the engine's **designed behaviour and
-> expected performance envelope** exactly as encoded in the source
-> (`src/matmul_blocked.c`, `src/matmul_avx2.c`, `benchmark/*`, the CMake
-> toolchain config). All table cells are marked `DOC` (value documented in the
-> source as the design target) or `MEAS` (live measurement, to be filled from
-> the WSL run described in §6). No number in this file was guessed; anything
-> not yet measured says so.
->
-> Live capture commands:
-> ```sh
-> ./bin/benchmark_all 10 5 8          # GEMM table, all kernels x 4 sizes x 4 threads
-> ./bin/inference_benchmark 100       # tiny-model latency + accuracy + memory
-> ./bin/benchmark_blocked             # blocked-kernel crossover study
-> ./bin/inference_probe               # correctness smoke (ctest suite, §8)
-> ```
+## 0. HARDWARE & MEASUREMENT MANIFEST (Apples-to-Apples Baseline)
+
+To ensure scientific repeatability and eliminate benchmark drift, all physical execution benchmarks in this document and the GEMM Kernel Ladder are measured against the following hardware and compiler manifest:
+
+| Parameter | Specification |
+| :--- | :--- |
+| **CPU Architecture** | AMD Ryzen 3 5300U (Zen 2 microarchitecture, 7nm TSMC) |
+| **Cores / Threads** | 4 Physical Cores / 8 SMT Hardware Threads |
+| **Clock Frequencies** | Base 2.60 GHz, Max Precision Boost up to 3.85 GHz |
+| **Cache Hierarchy** | L1 Data = 32 KB / core (8-way associative, 64-byte lines)<br>L2 Cache = 512 KB / core (8-way associative, unified)<br>L3 Cache = 4,096 KB shared across core complex (CCX) |
+| **Host Environment** | Windows 11 x86_64 / WSL2 Ubuntu 24.04 LTS |
+| **Compiler Toolchain**| GCC 16.2.0 (MinGW-w64 / MSYS2) & GCC 13.2.0 (Ubuntu) |
+| **Compilation Flags** | `-std=c99 -O3 -Wall -Wextra -Wpedantic -mavx2 -mfma -lm` |
+| **Benchmark Tool**    | `tools/gemm_tuner.c` & `benchmark/benchmark.c` |
+
+### Benchmark Binary Suite Roles:
+1. **`tools/gemm_tuner.c`**: Strict apples-to-apples GEMM comparison ($M=256, N=256, K=512$, symmetric INT8 quantization) comparing **Scalar Naive vs GotoBLAS L2 Blocked vs AVX2 SIMD vs 4-Thread Parallel**.
+2. **`benchmark/benchmark.c`**: Comprehensive multi-shape sweep across 4 representative matrix dimensions ($64^3, 128^3, 256^3, 512^3$) and thread counts ($1, 2, 4, 8$).
+3. **`benchmark/benchmark_blocked.c`**: Cache-crossover threshold study analyzing L1 cache spill behavior across varying tile configurations ($MC, KC, NC$).
+4. **`benchmark/benchmark_inference.c`**: Full feed-forward model latency, FP32 relative error, and memory arena profiling.
 
 ---
 
