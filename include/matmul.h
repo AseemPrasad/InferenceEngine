@@ -17,9 +17,9 @@
  * RETURN CODES (all kernels):
  *   0  success
  *  -1  invalid tensor shapes (mismatched/oversized; see validate_gemm_shapes)
- *  -2  invalid config (num_threads out of [1, GEMM_MAX_THREADS], transpose
- *      not 0/1, INT8 alpha/beta not exactly 1.0/0.0 or accumulator size
- *      beyond int32, ...)
+ *  -2  invalid config: k > 132,104 (mathematical INT32 accumulator overflow limit),
+ *      num_threads out of [1, GEMM_MAX_THREADS], transpose not 0/1,
+ *      or INT8 alpha/beta not exactly 1.0/0.0.
  *  -3  allocation failure
  */
 

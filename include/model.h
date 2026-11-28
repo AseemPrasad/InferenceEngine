@@ -148,6 +148,24 @@ size_t model_get_workspace_size(const model_t *m, int batch_size);
 int model_infer_workspace(model_t *m, tensor_t *input, tensor_t *output,
                           void *workspace, size_t workspace_size, int num_threads);
 
+/* Persistent execution context (avoids per-inference heap and thread-pool allocations) */
+typedef struct {
+    model_t       *model;
+    void          *pool; /* opaque thread_pool_t handle */
+    void          *workspace;
+    size_t         workspace_size;
+    int            num_threads;
+} ie_context_t;
+
+/* Create long-lived engine context: pre-allocates scratch memory and worker threads once */
+ie_context_t *ie_context_create(model_t *m, int batch_size, int num_threads);
+
+/* Fast inference using persistent context (zero allocation, zero thread spawn overhead) */
+int ie_context_infer(ie_context_t *ctx, tensor_t *input, tensor_t *output);
+
+/* Release persistent context resources */
+void ie_context_free(ie_context_t *ctx);
+
 /*
  * model_print_summary - one line per layer: type, name, m/n/k, per-output
  * bytes, and per-layer quantization scale/zero-point; plus model totals.

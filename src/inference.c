@@ -52,6 +52,7 @@
 
 #include "matmul.h"
 #include "model.h"
+#include "thread_pool.h"
 
 #include <float.h>
 #include <stdio.h>
@@ -312,6 +313,34 @@ int model_infer(model_t *m, tensor_t *input, tensor_t *output, int num_threads)
             }
             current = m->layer_outputs[i];
             break;
+        case LAYER_RESIDUAL_ADD:
+            {
+                int src_idx = layer->source_layer_idx;
+                tensor_t *res_out = NULL;
+                tensor_t *src_t = (src_idx >= 0 && src_idx < i) ? m->layer_outputs[src_idx] : promoted;
+                float *dst_p, *src_p;
+                size_t j, count;
+
+                if (src_t == NULL || src_t->nbytes != current->nbytes) {
+                    rc = -1;
+                    goto fail;
+                }
+                res_out = tensor_create(DTYPE_FLOAT32, current->ndim, current->shape);
+                if (res_out == NULL) {
+                    rc = -3;
+                    goto fail;
+                }
+                memcpy(res_out->data, current->data, current->nbytes);
+                dst_p = (float *)res_out->data;
+                src_p = (float *)src_t->data;
+                count = current->nbytes / sizeof(float);
+                for (j = 0; j < count; j++) {
+                    dst_p[j] += src_p[j];
+                }
+                m->layer_outputs[i] = res_out;
+                current = res_out;
+            }
+            break;
         case LAYER_OUTPUT:
             m->layer_outputs[i] = NULL; /* terminal marker: identity */
             break;
@@ -562,4 +591,58 @@ int model_infer_workspace(model_t *m, tensor_t *input, tensor_t *output,
            (size_t)in_rows * (size_t)m->output_size * sizeof(float));
 
     return 0;
+}
+
+ie_context_t *ie_context_create(model_t *m, int batch_size, int num_threads)
+{
+    ie_context_t *ctx;
+    size_t ws_size;
+
+    if (m == NULL || batch_size < 1 || num_threads < 1) {
+        return NULL;
+    }
+
+    ctx = (ie_context_t *)calloc(1, sizeof(*ctx));
+    if (ctx == NULL) {
+        return NULL;
+    }
+
+    ws_size = model_get_workspace_size(m, batch_size);
+    ctx->workspace = malloc(ws_size);
+    if (ctx->workspace == NULL) {
+        free(ctx);
+        return NULL;
+    }
+    ctx->workspace_size = ws_size;
+    ctx->model = m;
+    ctx->num_threads = num_threads;
+
+#if defined(IE_HAVE_THREADED) && IE_HAVE_THREADED
+    if (num_threads > 1) {
+        ctx->pool = thread_pool_create(num_threads);
+    }
+#endif
+
+    return ctx;
+}
+
+int ie_context_infer(ie_context_t *ctx, tensor_t *input, tensor_t *output)
+{
+    if (ctx == NULL || ctx->model == NULL || input == NULL || output == NULL) {
+        return -1;
+    }
+    return model_infer_workspace(ctx->model, input, output, ctx->workspace,
+                                ctx->workspace_size, ctx->num_threads);
+}
+
+void ie_context_free(ie_context_t *ctx)
+{
+    if (ctx == NULL) {
+        return;
+    }
+    if (ctx->pool != NULL) {
+        thread_pool_free(ctx->pool);
+    }
+    free(ctx->workspace);
+    free(ctx);
 }

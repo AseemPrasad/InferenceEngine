@@ -270,6 +270,16 @@ static uint32_t fnv1a_update(uint32_t hash, const void *data, size_t len)
     return hash;
 }
 
+static inline uint32_t ie_to_le32(uint32_t x)
+{
+#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
+    return ((x & 0xFFu) << 24) | ((x & 0xFF00u) << 8) |
+           ((x & 0xFF0000u) >> 8) | ((x >> 24) & 0xFFu);
+#else
+    return x;
+#endif
+}
+
 static int write_bytes(FILE *f, const void *data, size_t len, uint32_t *hash)
 {
     if (fwrite(data, 1, len, f) != len) {
@@ -283,17 +293,22 @@ static int write_bytes(FILE *f, const void *data, size_t len, uint32_t *hash)
 
 static int write_u32(FILE *f, uint32_t val, uint32_t *hash)
 {
-    return write_bytes(f, &val, sizeof(val), hash);
+    uint32_t le = ie_to_le32(val);
+    return write_bytes(f, &le, sizeof(le), hash);
 }
 
 static int write_i32(FILE *f, int32_t val, uint32_t *hash)
 {
-    return write_bytes(f, &val, sizeof(val), hash);
+    uint32_t le = ie_to_le32((uint32_t)val);
+    return write_bytes(f, &le, sizeof(le), hash);
 }
 
 static int write_f32(FILE *f, float val, uint32_t *hash)
 {
-    return write_bytes(f, &val, sizeof(val), hash);
+    union { float f; uint32_t u; } u;
+    u.f = val;
+    u.u = ie_to_le32(u.u);
+    return write_bytes(f, &u.u, sizeof(u.u), hash);
 }
 
 static int write_str(FILE *f, const char *s, uint32_t *hash)
@@ -435,17 +450,31 @@ static int read_bytes(FILE *f, void *data, size_t len, uint32_t *hash)
 
 static int read_u32(FILE *f, uint32_t *val, uint32_t *hash)
 {
-    return read_bytes(f, val, sizeof(*val), hash);
+    int rc = read_bytes(f, val, sizeof(*val), hash);
+    if (rc == 0 && val != NULL) {
+        *val = ie_to_le32(*val);
+    }
+    return rc;
 }
 
 static int read_i32(FILE *f, int32_t *val, uint32_t *hash)
 {
-    return read_bytes(f, val, sizeof(*val), hash);
+    int rc = read_bytes(f, val, sizeof(*val), hash);
+    if (rc == 0 && val != NULL) {
+        *val = (int32_t)ie_to_le32((uint32_t)*val);
+    }
+    return rc;
 }
 
 static int read_f32(FILE *f, float *val, uint32_t *hash)
 {
-    return read_bytes(f, val, sizeof(*val), hash);
+    union { float f; uint32_t u; } u;
+    int rc = read_bytes(f, &u.u, sizeof(u.u), hash);
+    if (rc == 0 && val != NULL) {
+        u.u = ie_to_le32(u.u);
+        *val = u.f;
+    }
+    return rc;
 }
 
 static char *read_str(FILE *f, uint32_t *hash)

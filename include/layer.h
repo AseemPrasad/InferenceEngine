@@ -52,9 +52,10 @@
 #include "quantization.h"
 
 /* Layer types */
-#define LAYER_MATMUL 0   /* quantized matmul (+ optional bias) + requantize */
-#define LAYER_RELU   1   /* ReLU on the dequantized activation + requantize */
-#define LAYER_OUTPUT 2   /* terminal identity: emit FP32 model result */
+#define LAYER_MATMUL       0   /* quantized matmul (+ optional bias) + requantize */
+#define LAYER_RELU         1   /* ReLU on the dequantized activation + requantize */
+#define LAYER_OUTPUT       2   /* terminal identity: emit FP32 model result */
+#define LAYER_RESIDUAL_ADD 3   /* element-wise residual addition from a prior layer */
 
 typedef struct {
     int layer_type;                 /* one of LAYER_*                         */
@@ -67,6 +68,7 @@ typedef struct {
     int m, n, k;                    /* MATMUL shape (see SHAPE CONVENTION)    */
     char *name;                     /* borrowed label, e.g. "fc1" (may be
                                        NULL; not freed by the layer)          */
+    int source_layer_idx;           /* For LAYER_RESIDUAL_ADD: prior layer index */
 } layer_t;
 
 #endif /* LAYER_H_INCLUDED */

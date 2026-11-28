@@ -478,9 +478,9 @@ float measure_quantization_error(tensor_t *original_f32,
  * RETURN CODES (all kernels):
  *   0  success
  *  -1  invalid tensor shapes (mismatched/oversized; see validate_gemm_shapes)
- *  -2  invalid config (num_threads out of [1, GEMM_MAX_THREADS], transpose
- *      not 0/1, INT8 alpha/beta not exactly 1.0/0.0 or accumulator size
- *      beyond int32, ...)
+ *  -2  invalid config: k > 132,104 (mathematical INT32 accumulator overflow limit),
+ *      num_threads out of [1, GEMM_MAX_THREADS], transpose not 0/1,
+ *      or INT8 alpha/beta not exactly 1.0/0.0.
  *  -3  allocation failure
  */
 
@@ -753,9 +753,10 @@ int validate_gemm_shapes(tensor_t *A, tensor_t *B, tensor_t *C,
 
 
 /* Layer types */
-#define LAYER_MATMUL 0   /* quantized matmul (+ optional bias) + requantize */
-#define LAYER_RELU   1   /* ReLU on the dequantized activation + requantize */
-#define LAYER_OUTPUT 2   /* terminal identity: emit FP32 model result */
+#define LAYER_MATMUL       0   /* quantized matmul (+ optional bias) + requantize */
+#define LAYER_RELU         1   /* ReLU on the dequantized activation + requantize */
+#define LAYER_OUTPUT       2   /* terminal identity: emit FP32 model result */
+#define LAYER_RESIDUAL_ADD 3   /* element-wise residual addition from a prior layer */
 
 typedef struct {
     int layer_type;                 /* one of LAYER_*                         */
@@ -768,6 +769,7 @@ typedef struct {
     int m, n, k;                    /* MATMUL shape (see SHAPE CONVENTION)    */
     char *name;                     /* borrowed label, e.g. "fc1" (may be
                                        NULL; not freed by the layer)          */
+    int source_layer_idx;           /* For LAYER_RESIDUAL_ADD: prior layer index */
 } layer_t;
 
 #endif /* LAYER_H_INCLUDED */
@@ -922,6 +924,24 @@ size_t model_get_workspace_size(const model_t *m, int batch_size);
  */
 int model_infer_workspace(model_t *m, tensor_t *input, tensor_t *output,
                           void *workspace, size_t workspace_size, int num_threads);
+
+/* Persistent execution context (avoids per-inference heap and thread-pool allocations) */
+typedef struct {
+    model_t       *model;
+    void          *pool; /* opaque thread_pool_t handle */
+    void          *workspace;
+    size_t         workspace_size;
+    int            num_threads;
+} ie_context_t;
+
+/* Create long-lived engine context: pre-allocates scratch memory and worker threads once */
+ie_context_t *ie_context_create(model_t *m, int batch_size, int num_threads);
+
+/* Fast inference using persistent context (zero allocation, zero thread spawn overhead) */
+int ie_context_infer(ie_context_t *ctx, tensor_t *input, tensor_t *output);
+
+/* Release persistent context resources */
+void ie_context_free(ie_context_t *ctx);
 
 /*
  * model_print_summary - one line per layer: type, name, m/n/k, per-output

@@ -308,9 +308,13 @@ tensor_t *tensor_create_aligned(int dtype, int ndim, const int *shape, int align
     t->dtype = dtype;
     t->owner = 1;
     t->nbytes = (size_t)nbytes;
-    /* aligned == 1 iff the pointer landed on a 64-byte boundary; always
-     * true for alignment >= 64, truthfully reflects 16/32-byte requests */
+    /* On Windows, mark that _aligned_malloc was used so tensor_free calls _aligned_free;
+     * on all platforms also truthfully reflects 64-byte alignment */
+#if defined(_WIN32)
+    t->aligned = 1;
+#else
     t->aligned = (((uintptr_t)data & TENSOR_ALIGN64_MASK) == 0u) ? 1 : 0;
+#endif
 
     return t;
 }

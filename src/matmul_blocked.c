@@ -473,6 +473,10 @@ int matmul_int8_blocked(tensor_t *A, tensor_t *B, tensor_t *C_out,
     int m = config.m;
     int rc;
 
+    if (config.transposeA != 0 || config.transposeB != 0) {
+        return matmul_int8_scalar(A, B, C_out, qA, qB, qC_in, qC_out, config);
+    }
+
     rc = ie_validate_blocked_gemm(A, B, C_out, qA, qB, qC_in, qC_out, config);
     if (rc != 0) {
         return rc;

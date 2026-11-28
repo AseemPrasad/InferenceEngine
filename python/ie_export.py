@@ -27,11 +27,13 @@ class IEMODWriter:
         self.input_size = None
         self.output_size = None
 
-    def add_matmul_layer(self, name: str, weights_fp32: np.ndarray, bias_fp32: np.ndarray = None):
+    def add_matmul_layer(self, name: str, weights_fp32: np.ndarray, bias_fp32: np.ndarray = None, act_scale_in: float = None, act_scale_out: float = None):
         """
         Add a quantized dense layer.
         weights_fp32: 2D array [k, n]
         bias_fp32: optional 1D array [n]
+        act_scale_in: optional calibrated input activation scale (defaults to 1.0/128.0)
+        act_scale_out: optional calibrated output activation scale (defaults to 1.0/128.0)
         """
         assert weights_fp32.ndim == 2, "Weights must be 2D [k, n]"
         k, n = weights_fp32.shape
@@ -45,8 +47,9 @@ class IEMODWriter:
         w_scale = (max_abs / 127.0) if max_abs > 0 else 1.0
         w_i8 = np.clip(np.round(weights_fp32 / w_scale), -128, 127).astype(np.int8)
 
-        # Standard activations scale default: 1.0 / 128.0
-        act_scale = 1.0 / 128.0
+        # Standard activations scale default: 1.0 / 128.0 if not calibrated
+        scale_in = float(act_scale_in) if act_scale_in is not None and act_scale_in > 0 else (1.0 / 128.0)
+        scale_out = float(act_scale_out) if act_scale_out is not None and act_scale_out > 0 else (1.0 / 128.0)
 
         layer_dict = {
             "type": 0,  # LAYER_MATMUL
@@ -56,12 +59,25 @@ class IEMODWriter:
             "k": k,
             "qW": {"scale": w_scale, "zero_point": 0, "scheme": 0, "min": float(np.min(weights_fp32)), "max": float(np.max(weights_fp32))},
             "qB": {"scale": 1.0, "zero_point": 0, "scheme": 0, "min": 0.0, "max": 0.0},
-            "qA_in": {"scale": act_scale, "zero_point": 0, "scheme": 0, "min": -1.0, "max": 1.0},
-            "qA_out": {"scale": act_scale, "zero_point": 0, "scheme": 0, "min": -1.0, "max": 1.0},
+            "qA_in": {"scale": scale_in, "zero_point": 0, "scheme": 0, "min": -128.0 * scale_in, "max": 127.0 * scale_in},
+            "qA_out": {"scale": scale_out, "zero_point": 0, "scheme": 0, "min": -128.0 * scale_out, "max": 127.0 * scale_out},
             "weights": w_i8,
             "bias": bias_fp32.astype(np.float32) if bias_fp32 is not None else None
         }
         self.layers.append(layer_dict)
+
+    def calibrate_scales_from_samples(self, layer_activations: list):
+        """
+        Calibrate activation scales using actual sample distributions:
+        scale = max(|min_val|, |max_val|) / 127.0
+        """
+        for idx, act in enumerate(layer_activations):
+            if idx < len(self.layers) and self.layers[idx]["type"] == 0:
+                max_abs = float(np.max(np.abs(act)))
+                if max_abs > 0:
+                    calibrated_scale = max_abs / 127.0
+                    self.layers[idx]["qA_in"]["scale"] = calibrated_scale
+                    self.layers[idx]["qA_out"]["scale"] = calibrated_scale
 
     def add_relu_layer(self, name: str = "relu"):
         self.layers.append({
@@ -145,6 +161,57 @@ class IEMODWriter:
             f.write(struct.pack("<I", checksum))
 
         print(f"[IEMODWriter] Successfully saved '{filepath}' ({len(buf) + 9} bytes, hash={checksum:#x})")
+
+
+def export_pytorch_sequential(torch_model, sample_input, filepath: str, model_name: str = "exported_model"):
+    """
+    Export a PyTorch nn.Sequential model with automated activation range calibration.
+    Runs a forward pass with sample_input to capture real layer activation distributions.
+    """
+    try:
+        import torch
+        import torch.nn as nn
+    except ImportError:
+        print("[ie_export] Warning: PyTorch is not installed in the current environment.")
+        return False
+
+    writer = IEMODWriter(name=model_name)
+    activations = []
+
+    def hook_fn(module, inp, out):
+        activations.append(out.detach().cpu().numpy())
+
+    hooks = []
+    for layer in torch_model:
+        if isinstance(layer, nn.Linear):
+            hooks.append(layer.register_forward_hook(hook_fn))
+
+    # Run calibration pass
+    with torch.no_grad():
+        if not isinstance(sample_input, torch.Tensor):
+            sample_input = torch.tensor(sample_input, dtype=torch.float32)
+        torch_model(sample_input)
+
+    for h in hooks:
+        h.remove()
+
+    act_idx = 0
+    for idx, layer in enumerate(torch_model):
+        if isinstance(layer, nn.Linear):
+            w = layer.weight.detach().cpu().numpy().T  # [k, n]
+            b = layer.bias.detach().cpu().numpy() if layer.bias is not None else None
+            scale_out = None
+            if act_idx < len(activations):
+                max_abs = float(np.max(np.abs(activations[act_idx])))
+                if max_abs > 0:
+                    scale_out = max_abs / 127.0
+                act_idx += 1
+            writer.add_matmul_layer(f"fc_{idx}", w, b, act_scale_out=scale_out)
+        elif isinstance(layer, nn.ReLU):
+            writer.add_relu_layer(f"relu_{idx}")
+
+    writer.save(filepath)
+    return True
 
 
 if __name__ == "__main__":

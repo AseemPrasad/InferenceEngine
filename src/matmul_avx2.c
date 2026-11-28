@@ -179,12 +179,7 @@ static int round_away(float x)
     return f;
 }
 
-/*
- * requantize a real value to int8 via `scale`: q = round(value / scale),
- * clamped to [-128, 127]. `clipped` counts every out-of-range rounded
- * value. Mirrors matmul_int8_scalar.c / matmul_blocked.c so all kernels
- * agree bit-for-bit.
- */
+#if 0
 static int requant_int8(float value, float scale, int *clipped)
 {
     float q = value / scale;
@@ -199,22 +194,12 @@ static int requant_int8(float value, float scale, int *clipped)
     return round_away(q);
 }
 
-/*
- * tile_end(start, step, limit) = min(start + step, limit), computed in
- * int64 so start + step can never overflow int when limit is near INT_MAX.
- * The result is <= limit <= INT_MAX, so the (int) cast is safe.
- */
 static int tile_end(int start, int step, int limit)
 {
     int64_t end = (int64_t)start + (int64_t)step;
     return (int)(end < (int64_t)limit ? end : limit);
 }
 
-/*
- * Allocate `bytes` and return a pointer aligned to 64 bytes (the cache
- * line assumption) in *out. Returns the original malloc'd pointer (which
- * must be passed to free()) or NULL on failure.
- */
 static unsigned char *aligned_scratch(size_t bytes, int8_t **out)
 {
     size_t total = bytes + 63;
@@ -226,6 +211,7 @@ static unsigned char *aligned_scratch(size_t bytes, int8_t **out)
     *out = (int8_t *)(void *)(raw + ((64 - ((size_t)(uintptr_t)raw & 63u)) & 63u));
     return raw;
 }
+#endif
 
 #if defined(__AVX2__)
 
@@ -458,6 +444,10 @@ int matmul_int8_avx2(tensor_t *A, tensor_t *B, tensor_t *C_out,
                      gemm_config_t config)
 {
     int rc;
+
+    if (config.transposeA != 0 || config.transposeB != 0) {
+        return matmul_int8_scalar(A, B, C_out, qA, qB, qC_in, qC_out, config);
+    }
 
     rc = ie_validate_blocked_gemm(A, B, C_out, qA, qB, qC_in, qC_out, config);
     if (rc != 0) {

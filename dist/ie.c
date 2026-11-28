@@ -563,18 +563,56 @@ struct thread_pool_t {
     int           tasks_submitted;
     int           tasks_capacity;
     pthread_mutex_t mutex;       /* protects tasks_submitted / tasks[]    */
+    pthread_cond_t  work_cv;
+    pthread_cond_t  done_cv;
+    int           active_workers;
+    int           shutdown;
+    int           batch_active;
+    int           tasks_completed;
 };
 
-/* ---- worker: run the task's callback ----------------------------------- */
-static void *pool_worker(void *arg)
+/* ---- persistent worker loop ------------------------------------------- */
+static void *pool_worker_persistent(void *arg)
 {
-    task_t *task = (task_t *)arg;
-    task->status = TASK_RUNNING;
-    if (task->func != NULL) {
-        task->func(task);
-    } else {
-        task->status = TASK_ERROR;
+    thread_pool_t *pool = (thread_pool_t *)arg;
+
+    while (1) {
+        task_t *task = NULL;
+        pthread_mutex_lock(&pool->mutex);
+
+        while (!pool->shutdown && (!pool->batch_active || pool->tasks_submitted == 0)) {
+            pthread_cond_wait(&pool->work_cv, &pool->mutex);
+        }
+
+        if (pool->shutdown) {
+            pthread_mutex_unlock(&pool->mutex);
+            break;
+        }
+
+        if (pool->tasks_submitted > 0) {
+            task = pool->tasks[--pool->tasks_submitted];
+        }
+
+        pthread_mutex_unlock(&pool->mutex);
+
+        if (task != NULL) {
+            task->status = TASK_RUNNING;
+            if (task->func != NULL) {
+                task->func(task);
+            } else {
+                task->status = TASK_ERROR;
+            }
+
+            pthread_mutex_lock(&pool->mutex);
+            pool->tasks_completed++;
+            if (pool->tasks_completed == pool->active_workers) {
+                pool->batch_active = 0;
+                pthread_cond_broadcast(&pool->done_cv);
+            }
+            pthread_mutex_unlock(&pool->mutex);
+        }
     }
+
     return NULL;
 }
 
@@ -583,6 +621,7 @@ static void *pool_worker(void *arg)
 thread_pool_t *thread_pool_create(int num_threads)
 {
     thread_pool_t *pool;
+    int i;
 
     if (num_threads < 1) {
         return NULL;
@@ -607,15 +646,37 @@ thread_pool_t *thread_pool_create(int num_threads)
     }
 
     pthread_mutex_init(&pool->mutex, NULL);
+    pthread_cond_init(&pool->work_cv, NULL);
+    pthread_cond_init(&pool->done_cv, NULL);
+    pool->shutdown = 0;
+    pool->batch_active = 0;
+
+    for (i = 0; i < num_threads; i++) {
+        pthread_create(&pool->threads[i], NULL, pool_worker_persistent, pool);
+    }
+
     return pool;
 }
 
 void thread_pool_free(thread_pool_t *pool)
 {
+    int i;
     if (pool == NULL) {
         return;
     }
+
+    pthread_mutex_lock(&pool->mutex);
+    pool->shutdown = 1;
+    pthread_cond_broadcast(&pool->work_cv);
+    pthread_mutex_unlock(&pool->mutex);
+
+    for (i = 0; i < pool->num_threads; i++) {
+        pthread_join(pool->threads[i], NULL);
+    }
+
     pthread_mutex_destroy(&pool->mutex);
+    pthread_cond_destroy(&pool->work_cv);
+    pthread_cond_destroy(&pool->done_cv);
     free(pool->threads);
     free(pool->tasks);
     free(pool);
@@ -633,6 +694,7 @@ int thread_pool_submit_task(thread_pool_t *pool, task_t *task)
         return -1;
     }
     task->status = TASK_PENDING;
+    task->thread_id = pool->tasks_submitted;
     pool->tasks[pool->tasks_submitted] = task;
     pool->tasks_submitted++;
     pthread_mutex_unlock(&pool->mutex);
@@ -644,30 +706,37 @@ int thread_pool_wait_all(thread_pool_t *pool)
 {
     int i;
     int errors = 0;
+    int total_tasks;
 
     if (pool == NULL) {
         return -1;
     }
 
-    /* Launch one pthread per submitted task */
-    for (i = 0; i < pool->tasks_submitted; i++) {
-        pool->tasks[i]->thread_id = i;
-        pthread_create(&pool->threads[i], NULL, pool_worker, pool->tasks[i]);
+    pthread_mutex_lock(&pool->mutex);
+    total_tasks = pool->tasks_submitted;
+    if (total_tasks == 0) {
+        pthread_mutex_unlock(&pool->mutex);
+        return 0;
     }
 
-    /* Join all threads */
-    for (i = 0; i < pool->tasks_submitted; i++) {
-        pthread_join(pool->threads[i], NULL);
+    pool->active_workers = total_tasks;
+    pool->tasks_completed = 0;
+    pool->batch_active = 1;
+    pthread_cond_broadcast(&pool->work_cv);
+
+    while (pool->batch_active) {
+        pthread_cond_wait(&pool->done_cv, &pool->mutex);
     }
 
-    /* Collect results */
-    for (i = 0; i < pool->tasks_submitted; i++) {
+    for (i = 0; i < total_tasks; i++) {
         if (pool->tasks[i]->status == TASK_ERROR) {
             errors++;
         }
     }
 
     pool->tasks_submitted = 0;
+    pthread_mutex_unlock(&pool->mutex);
+
     return errors == 0 ? 0 : -1;
 }
 
@@ -990,9 +1059,13 @@ tensor_t *tensor_create_aligned(int dtype, int ndim, const int *shape, int align
     t->dtype = dtype;
     t->owner = 1;
     t->nbytes = (size_t)nbytes;
-    /* aligned == 1 iff the pointer landed on a 64-byte boundary; always
-     * true for alignment >= 64, truthfully reflects 16/32-byte requests */
+    /* On Windows, mark that _aligned_malloc was used so tensor_free calls _aligned_free;
+     * on all platforms also truthfully reflects 64-byte alignment */
+#if defined(_WIN32)
+    t->aligned = 1;
+#else
     t->aligned = (((uintptr_t)data & TENSOR_ALIGN64_MASK) == 0u) ? 1 : 0;
+#endif
 
     return t;
 }
@@ -2412,6 +2485,10 @@ int matmul_int8_blocked(tensor_t *A, tensor_t *B, tensor_t *C_out,
     int m = config.m;
     int rc;
 
+    if (config.transposeA != 0 || config.transposeB != 0) {
+        return matmul_int8_scalar(A, B, C_out, qA, qB, qC_in, qC_out, config);
+    }
+
     rc = ie_validate_blocked_gemm(A, B, C_out, qA, qB, qC_in, qC_out, config);
     if (rc != 0) {
         return rc;
@@ -2603,12 +2680,7 @@ static int m_avx2_round_away(float x)
     return f;
 }
 
-/*
- * requantize a real value to int8 via `scale`: q = round(value / scale),
- * clamped to [-128, 127]. `clipped` counts every out-of-range rounded
- * value. Mirrors matmul_int8_scalar.c / matmul_blocked.c so all kernels
- * agree bit-for-bit.
- */
+#if 0
 static int m_avx2_requant_int8(float value, float scale, int *clipped)
 {
     float q = value / scale;
@@ -2623,22 +2695,12 @@ static int m_avx2_requant_int8(float value, float scale, int *clipped)
     return m_avx2_round_away(q);
 }
 
-/*
- * m_avx2_tile_end(start, step, limit) = min(start + step, limit), computed in
- * int64 so start + step can never overflow int when limit is near INT_MAX.
- * The result is <= limit <= INT_MAX, so the (int) cast is safe.
- */
 static int m_avx2_tile_end(int start, int step, int limit)
 {
     int64_t end = (int64_t)start + (int64_t)step;
     return (int)(end < (int64_t)limit ? end : limit);
 }
 
-/*
- * Allocate `bytes` and return a pointer aligned to 64 bytes (the cache
- * line assumption) in *out. Returns the original malloc'd pointer (which
- * must be passed to free()) or NULL on failure.
- */
 static unsigned char *m_avx2_aligned_scratch(size_t bytes, int8_t **out)
 {
     size_t total = bytes + 63;
@@ -2650,6 +2712,7 @@ static unsigned char *m_avx2_aligned_scratch(size_t bytes, int8_t **out)
     *out = (int8_t *)(void *)(raw + ((64 - ((size_t)(uintptr_t)raw & 63u)) & 63u));
     return raw;
 }
+#endif
 
 #if defined(__AVX2__)
 
@@ -2882,6 +2945,10 @@ int matmul_int8_avx2(tensor_t *A, tensor_t *B, tensor_t *C_out,
                      gemm_config_t config)
 {
     int rc;
+
+    if (config.transposeA != 0 || config.transposeB != 0) {
+        return matmul_int8_scalar(A, B, C_out, qA, qB, qC_in, qC_out, config);
+    }
 
     rc = ie_validate_blocked_gemm(A, B, C_out, qA, qB, qC_in, qC_out, config);
     if (rc != 0) {
@@ -3445,6 +3512,16 @@ static uint32_t fnv1a_update(uint32_t hash, const void *data, size_t len)
     return hash;
 }
 
+static inline uint32_t ie_to_le32(uint32_t x)
+{
+#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
+    return ((x & 0xFFu) << 24) | ((x & 0xFF00u) << 8) |
+           ((x & 0xFF0000u) >> 8) | ((x >> 24) & 0xFFu);
+#else
+    return x;
+#endif
+}
+
 static int write_bytes(FILE *f, const void *data, size_t len, uint32_t *hash)
 {
     if (fwrite(data, 1, len, f) != len) {
@@ -3458,17 +3535,22 @@ static int write_bytes(FILE *f, const void *data, size_t len, uint32_t *hash)
 
 static int write_u32(FILE *f, uint32_t val, uint32_t *hash)
 {
-    return write_bytes(f, &val, sizeof(val), hash);
+    uint32_t le = ie_to_le32(val);
+    return write_bytes(f, &le, sizeof(le), hash);
 }
 
 static int write_i32(FILE *f, int32_t val, uint32_t *hash)
 {
-    return write_bytes(f, &val, sizeof(val), hash);
+    uint32_t le = ie_to_le32((uint32_t)val);
+    return write_bytes(f, &le, sizeof(le), hash);
 }
 
 static int write_f32(FILE *f, float val, uint32_t *hash)
 {
-    return write_bytes(f, &val, sizeof(val), hash);
+    union { float f; uint32_t u; } u;
+    u.f = val;
+    u.u = ie_to_le32(u.u);
+    return write_bytes(f, &u.u, sizeof(u.u), hash);
 }
 
 static int write_str(FILE *f, const char *s, uint32_t *hash)
@@ -3610,17 +3692,31 @@ static int read_bytes(FILE *f, void *data, size_t len, uint32_t *hash)
 
 static int read_u32(FILE *f, uint32_t *val, uint32_t *hash)
 {
-    return read_bytes(f, val, sizeof(*val), hash);
+    int rc = read_bytes(f, val, sizeof(*val), hash);
+    if (rc == 0 && val != NULL) {
+        *val = ie_to_le32(*val);
+    }
+    return rc;
 }
 
 static int read_i32(FILE *f, int32_t *val, uint32_t *hash)
 {
-    return read_bytes(f, val, sizeof(*val), hash);
+    int rc = read_bytes(f, val, sizeof(*val), hash);
+    if (rc == 0 && val != NULL) {
+        *val = (int32_t)ie_to_le32((uint32_t)*val);
+    }
+    return rc;
 }
 
 static int read_f32(FILE *f, float *val, uint32_t *hash)
 {
-    return read_bytes(f, val, sizeof(*val), hash);
+    union { float f; uint32_t u; } u;
+    int rc = read_bytes(f, &u.u, sizeof(u.u), hash);
+    if (rc == 0 && val != NULL) {
+        u.u = ie_to_le32(u.u);
+        *val = u.f;
+    }
+    return rc;
 }
 
 static char *read_str(FILE *f, uint32_t *hash)
@@ -3906,6 +4002,7 @@ model_t *model_load_from_binary(const char *filepath)
 
 
 
+
 #include <float.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -4165,6 +4262,34 @@ int model_infer(model_t *m, tensor_t *input, tensor_t *output, int num_threads)
             }
             current = m->layer_outputs[i];
             break;
+        case LAYER_RESIDUAL_ADD:
+            {
+                int src_idx = layer->source_layer_idx;
+                tensor_t *res_out = NULL;
+                tensor_t *src_t = (src_idx >= 0 && src_idx < i) ? m->layer_outputs[src_idx] : promoted;
+                float *dst_p, *src_p;
+                size_t j, count;
+
+                if (src_t == NULL || src_t->nbytes != current->nbytes) {
+                    rc = -1;
+                    goto fail;
+                }
+                res_out = tensor_create(DTYPE_FLOAT32, current->ndim, current->shape);
+                if (res_out == NULL) {
+                    rc = -3;
+                    goto fail;
+                }
+                memcpy(res_out->data, current->data, current->nbytes);
+                dst_p = (float *)res_out->data;
+                src_p = (float *)src_t->data;
+                count = current->nbytes / sizeof(float);
+                for (j = 0; j < count; j++) {
+                    dst_p[j] += src_p[j];
+                }
+                m->layer_outputs[i] = res_out;
+                current = res_out;
+            }
+            break;
         case LAYER_OUTPUT:
             m->layer_outputs[i] = NULL; /* terminal marker: identity */
             break;
@@ -4415,6 +4540,60 @@ int model_infer_workspace(model_t *m, tensor_t *input, tensor_t *output,
            (size_t)in_rows * (size_t)m->output_size * sizeof(float));
 
     return 0;
+}
+
+ie_context_t *ie_context_create(model_t *m, int batch_size, int num_threads)
+{
+    ie_context_t *ctx;
+    size_t ws_size;
+
+    if (m == NULL || batch_size < 1 || num_threads < 1) {
+        return NULL;
+    }
+
+    ctx = (ie_context_t *)calloc(1, sizeof(*ctx));
+    if (ctx == NULL) {
+        return NULL;
+    }
+
+    ws_size = model_get_workspace_size(m, batch_size);
+    ctx->workspace = malloc(ws_size);
+    if (ctx->workspace == NULL) {
+        free(ctx);
+        return NULL;
+    }
+    ctx->workspace_size = ws_size;
+    ctx->model = m;
+    ctx->num_threads = num_threads;
+
+#if defined(IE_HAVE_THREADED) && IE_HAVE_THREADED
+    if (num_threads > 1) {
+        ctx->pool = thread_pool_create(num_threads);
+    }
+#endif
+
+    return ctx;
+}
+
+int ie_context_infer(ie_context_t *ctx, tensor_t *input, tensor_t *output)
+{
+    if (ctx == NULL || ctx->model == NULL || input == NULL || output == NULL) {
+        return -1;
+    }
+    return model_infer_workspace(ctx->model, input, output, ctx->workspace,
+                                ctx->workspace_size, ctx->num_threads);
+}
+
+void ie_context_free(ie_context_t *ctx)
+{
+    if (ctx == NULL) {
+        return;
+    }
+    if (ctx->pool != NULL) {
+        thread_pool_free(ctx->pool);
+    }
+    free(ctx->workspace);
+    free(ctx);
 }
 /* --- End src/inference.c --- */
 
