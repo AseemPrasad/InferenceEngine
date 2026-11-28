@@ -187,4 +187,12 @@ int model_save_to_binary(model_t *m, const char *filepath);
  */
 model_t *model_load_from_binary(const char *filepath);
 
+/*
+ * model_load_from_memory - restore a complete model graph directly from a
+ * contiguous memory buffer (e.g. Flash ROM / embedded byte array in .rodata).
+ * Zero file-system calls; performs exact same validation and FNV-1a check.
+ * Returns NULL on error or data corruption.
+ */
+model_t *model_load_from_memory(const void *buffer, size_t size);
+
 #endif /* MODEL_H_INCLUDED */

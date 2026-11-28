@@ -56,6 +56,8 @@
 #define LAYER_RELU         1   /* ReLU on the dequantized activation + requantize */
 #define LAYER_OUTPUT       2   /* terminal identity: emit FP32 model result */
 #define LAYER_RESIDUAL_ADD 3   /* element-wise residual addition from a prior layer */
+#define LAYER_TANH         4   /* hyperbolic tangent activation via fast LUT/approx */
+#define LAYER_SIGMOID      5   /* logistic sigmoid activation via fast LUT/approx */
 
 typedef struct {
     int layer_type;                 /* one of LAYER_*                         */

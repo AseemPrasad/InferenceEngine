@@ -230,6 +230,84 @@ static int run_relu_node(layer_t *layer, tensor_t *current, tensor_t **out)
     return 0;
 }
 
+/* one LAYER_TANH node; FP32 tanh(x), shape preserved */
+static int run_tanh_node(layer_t *layer, tensor_t *current, tensor_t **out)
+{
+    float *pin, *pout;
+    size_t n, i;
+
+    if (layer == NULL || current == NULL) {
+        return -1;
+    }
+    if (current->dtype != DTYPE_FLOAT32) {
+        return -2;
+    }
+
+    *out = tensor_create(DTYPE_FLOAT32, current->ndim, current->shape);
+    if (*out == NULL) {
+        MODEL_WARN("out of memory in layer '%s'\n",
+                   layer->name != NULL ? layer->name : "?");
+        return -3;
+    }
+
+    n = current->nbytes / sizeof(float);
+    pin = (float *)current->data;
+    pout = (float *)(*out)->data;
+    for (i = 0; i < n; i++) {
+        /* High-speed rational polynomial approximation of tanh for real-time DSP */
+        float x = pin[i];
+        if (x < -3.0f) {
+            pout[i] = -1.0f;
+        } else if (x > 3.0f) {
+            pout[i] = 1.0f;
+        } else {
+            float x2 = x * x;
+            pout[i] = x * (27.0f + x2) / (27.0f + 9.0f * x2);
+        }
+    }
+    return 0;
+}
+
+/* one LAYER_SIGMOID node; FP32 1 / (1 + exp(-x)), shape preserved */
+static int run_sigmoid_node(layer_t *layer, tensor_t *current, tensor_t **out)
+{
+    float *pin, *pout;
+    size_t n, i;
+
+    if (layer == NULL || current == NULL) {
+        return -1;
+    }
+    if (current->dtype != DTYPE_FLOAT32) {
+        return -2;
+    }
+
+    *out = tensor_create(DTYPE_FLOAT32, current->ndim, current->shape);
+    if (*out == NULL) {
+        MODEL_WARN("out of memory in layer '%s'\n",
+                   layer->name != NULL ? layer->name : "?");
+        return -3;
+    }
+
+    n = current->nbytes / sizeof(float);
+    pin = (float *)current->data;
+    pout = (float *)(*out)->data;
+    for (i = 0; i < n; i++) {
+        /* Fast sigmoid using tanh relationship: sigmoid(x) = 0.5 * (tanh(x/2) + 1) */
+        float hx = pin[i] * 0.5f;
+        float th;
+        if (hx < -3.0f) {
+            th = -1.0f;
+        } else if (hx > 3.0f) {
+            th = 1.0f;
+        } else {
+            float x2 = hx * hx;
+            th = hx * (27.0f + x2) / (27.0f + 9.0f * x2);
+        }
+        pout[i] = 0.5f * (th + 1.0f);
+    }
+    return 0;
+}
+
 int model_infer(model_t *m, tensor_t *input, tensor_t *output, int num_threads)
 {
     tensor_t *current = NULL;
@@ -308,6 +386,20 @@ int model_infer(model_t *m, tensor_t *input, tensor_t *output, int num_threads)
             break;
         case LAYER_RELU:
             rc = run_relu_node(layer, current, &m->layer_outputs[i]);
+            if (rc != 0) {
+                goto fail;
+            }
+            current = m->layer_outputs[i];
+            break;
+        case LAYER_TANH:
+            rc = run_tanh_node(layer, current, &m->layer_outputs[i]);
+            if (rc != 0) {
+                goto fail;
+            }
+            current = m->layer_outputs[i];
+            break;
+        case LAYER_SIGMOID:
+            rc = run_sigmoid_node(layer, current, &m->layer_outputs[i]);
             if (rc != 0) {
                 goto fail;
             }
@@ -580,6 +672,38 @@ int model_infer_workspace(model_t *m, tensor_t *input, tensor_t *output,
                 if (p[j] < 0.0f) {
                     p[j] = 0.0f;
                 }
+            }
+        } else if (l->layer_type == LAYER_TANH) {
+            float *p = (float *)current_act->data;
+            size_t count = (size_t)in_rows * (size_t)current_act->shape[1];
+            size_t j;
+            for (j = 0; j < count; j++) {
+                float x = p[j];
+                if (x < -3.0f) {
+                    p[j] = -1.0f;
+                } else if (x > 3.0f) {
+                    p[j] = 1.0f;
+                } else {
+                    float x2 = x * x;
+                    p[j] = x * (27.0f + x2) / (27.0f + 9.0f * x2);
+                }
+            }
+        } else if (l->layer_type == LAYER_SIGMOID) {
+            float *p = (float *)current_act->data;
+            size_t count = (size_t)in_rows * (size_t)current_act->shape[1];
+            size_t j;
+            for (j = 0; j < count; j++) {
+                float hx = p[j] * 0.5f;
+                float th;
+                if (hx < -3.0f) {
+                    th = -1.0f;
+                } else if (hx > 3.0f) {
+                    th = 1.0f;
+                } else {
+                    float x2 = hx * hx;
+                    th = hx * (27.0f + x2) / (27.0f + 9.0f * x2);
+                }
+                p[j] = 0.5f * (th + 1.0f);
             }
         } else if (l->layer_type == LAYER_OUTPUT) {
             break;

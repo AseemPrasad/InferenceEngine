@@ -2680,7 +2680,12 @@ static int m_avx2_round_away(float x)
     return f;
 }
 
-#if 0
+/*
+ * requantize a real value to int8 via `scale`: q = round(value / scale),
+ * clamped to [-128, 127]. `clipped` counts every out-of-range rounded
+ * value. Mirrors matmul_int8_scalar.c / matmul_blocked.c so all kernels
+ * agree bit-for-bit.
+ */
 static int m_avx2_requant_int8(float value, float scale, int *clipped)
 {
     float q = value / scale;
@@ -2695,12 +2700,22 @@ static int m_avx2_requant_int8(float value, float scale, int *clipped)
     return m_avx2_round_away(q);
 }
 
+/*
+ * m_avx2_tile_end(start, step, limit) = min(start + step, limit), computed in
+ * int64 so start + step can never overflow int when limit is near INT_MAX.
+ * The result is <= limit <= INT_MAX, so the (int) cast is safe.
+ */
 static int m_avx2_tile_end(int start, int step, int limit)
 {
     int64_t end = (int64_t)start + (int64_t)step;
     return (int)(end < (int64_t)limit ? end : limit);
 }
 
+/*
+ * Allocate `bytes` and return a pointer aligned to 64 bytes (the cache
+ * line assumption) in *out. Returns the original malloc'd pointer (which
+ * must be passed to free()) or NULL on failure.
+ */
 static unsigned char *m_avx2_aligned_scratch(size_t bytes, int8_t **out)
 {
     size_t total = bytes + 63;
@@ -2712,7 +2727,6 @@ static unsigned char *m_avx2_aligned_scratch(size_t bytes, int8_t **out)
     *out = (int8_t *)(void *)(raw + ((64 - ((size_t)(uintptr_t)raw & 63u)) & 63u));
     return raw;
 }
-#endif
 
 #if defined(__AVX2__)
 
@@ -3398,7 +3412,10 @@ int model_add_layer(model_t *m, layer_t *layer)
     }
     if (layer->layer_type != LAYER_MATMUL &&
         layer->layer_type != LAYER_RELU &&
-        layer->layer_type != LAYER_OUTPUT) {
+        layer->layer_type != LAYER_OUTPUT &&
+        layer->layer_type != LAYER_RESIDUAL_ADD &&
+        layer->layer_type != LAYER_TANH &&
+        layer->layer_type != LAYER_SIGMOID) {
         return -2;
     }
 
@@ -3945,6 +3962,261 @@ model_t *model_load_from_binary(const char *filepath)
     fclose(f);
     return m;
 }
+
+/* -------------------------------------------------------------------------
+ * Memory-based loader (Bare-metal / Flash ROM / Embedded .rodata execution)
+ * ------------------------------------------------------------------------- */
+
+typedef struct {
+    const uint8_t *ptr;
+    size_t rem;
+} mem_reader_t;
+
+static int mem_read_bytes(mem_reader_t *r, void *data, size_t len, uint32_t *hash)
+{
+    if (r == NULL || r->rem < len) {
+        return -1;
+    }
+    memcpy(data, r->ptr, len);
+    if (hash != NULL) {
+        *hash = fnv1a_update(*hash, data, len);
+    }
+    r->ptr += len;
+    r->rem -= len;
+    return 0;
+}
+
+static int mem_read_u32(mem_reader_t *r, uint32_t *val, uint32_t *hash)
+{
+    uint32_t raw;
+    if (mem_read_bytes(r, &raw, sizeof(raw), hash) != 0) {
+        return -1;
+    }
+    *val = ie_to_le32(raw);
+    return 0;
+}
+
+static int mem_read_i32(mem_reader_t *r, int32_t *val, uint32_t *hash)
+{
+    return mem_read_u32(r, (uint32_t *)val, hash);
+}
+
+static int mem_read_f32(mem_reader_t *r, float *val, uint32_t *hash)
+{
+    union { float f; uint32_t u; } u;
+    if (mem_read_bytes(r, &u.u, sizeof(u.u), hash) != 0) {
+        return -1;
+    }
+    u.u = ie_to_le32(u.u);
+    *val = u.f;
+    return 0;
+}
+
+static char *mem_read_str(mem_reader_t *r, uint32_t *hash)
+{
+    uint32_t len = 0;
+    char *s;
+    if (mem_read_u32(r, &len, hash) != 0) {
+        return NULL;
+    }
+    if (len == 0) {
+        return NULL;
+    }
+    s = (char *)malloc((size_t)len + 1);
+    if (s == NULL) {
+        return NULL;
+    }
+    if (mem_read_bytes(r, s, len, hash) != 0) {
+        free(s);
+        return NULL;
+    }
+    s[len] = '\0';
+    return s;
+}
+
+static int mem_read_qparams(mem_reader_t *r, quantization_params_t *q, uint32_t *hash)
+{
+    int32_t zero_point = 0;
+    int32_t scheme = 0;
+    if (mem_read_f32(r, &q->scale, hash) != 0 ||
+        mem_read_i32(r, &zero_point, hash) != 0 ||
+        mem_read_i32(r, &scheme, hash) != 0 ||
+        mem_read_f32(r, &q->min_val, hash) != 0 ||
+        mem_read_f32(r, &q->max_val, hash) != 0 ||
+        mem_read_f32(r, &q->calibration_min, hash) != 0 ||
+        mem_read_f32(r, &q->calibration_max, hash) != 0) {
+        return -1;
+    }
+    q->zero_point = zero_point;
+    q->scheme = (int)scheme;
+    return 0;
+}
+
+static tensor_t *mem_read_tensor(mem_reader_t *r, uint32_t *hash)
+{
+    int32_t dtype = 0, ndim = 0;
+    int32_t shape4[4] = {0};
+    uint32_t nbytes = 0;
+    tensor_t *t;
+    int shape[4];
+    int i;
+
+    if (mem_read_i32(r, &dtype, hash) != 0 ||
+        mem_read_i32(r, &ndim, hash) != 0 ||
+        mem_read_bytes(r, shape4, sizeof(shape4), hash) != 0 ||
+        mem_read_u32(r, &nbytes, hash) != 0) {
+        return NULL;
+    }
+
+    if (ndim < 1 || ndim > 4) {
+        return NULL;
+    }
+    for (i = 0; i < ndim; i++) {
+        shape[i] = (int)shape4[i];
+    }
+
+    t = tensor_create((int)dtype, (int)ndim, shape);
+    if (t == NULL) {
+        return NULL;
+    }
+    if ((uint32_t)t->nbytes != nbytes) {
+        tensor_free(t);
+        return NULL;
+    }
+
+    if (mem_read_bytes(r, t->data, t->nbytes, hash) != 0) {
+        tensor_free(t);
+        return NULL;
+    }
+
+    return t;
+}
+
+model_t *model_load_from_memory(const void *buffer, size_t size)
+{
+    mem_reader_t reader;
+    char magic[5];
+    uint32_t hash = 2166136261u;
+    uint32_t version = 0;
+    char *model_name = NULL;
+    int32_t input_size = 0, output_size = 0, num_layers = 0;
+    quantization_params_t qInput;
+    model_t *m = NULL;
+    int i;
+    uint32_t expected_hash = 0;
+
+    if (buffer == NULL || size < 24) {
+        return NULL;
+    }
+
+    reader.ptr = (const uint8_t *)buffer;
+    reader.rem = size;
+
+    if (mem_read_bytes(&reader, magic, 5, NULL) != 0 || memcmp(magic, "IEMOD", 5) != 0) {
+        return NULL;
+    }
+
+    if (mem_read_u32(&reader, &version, &hash) != 0 || version != 1u) {
+        return NULL;
+    }
+
+    model_name = mem_read_str(&reader, &hash);
+    if (mem_read_i32(&reader, &input_size, &hash) != 0 ||
+        mem_read_i32(&reader, &output_size, &hash) != 0 ||
+        mem_read_qparams(&reader, &qInput, &hash) != 0 ||
+        mem_read_i32(&reader, &num_layers, &hash) != 0 ||
+        num_layers < 1) {
+        free(model_name);
+        return NULL;
+    }
+
+    m = model_create((int)num_layers);
+    if (m == NULL) {
+        free(model_name);
+        return NULL;
+    }
+    m->name = model_name;
+    m->input_size = (int)input_size;
+    m->output_size = (int)output_size;
+    m->qInput = qInput;
+
+    for (i = 0; i < num_layers; i++) {
+        layer_t l;
+        int32_t layer_type = 0, lm = 0, ln = 0, lk = 0;
+        uint32_t has_bias = 0;
+        int rc;
+
+        memset(&l, 0, sizeof(l));
+        if (mem_read_i32(&reader, &layer_type, &hash) != 0) {
+            model_free(m);
+            return NULL;
+        }
+        l.layer_type = (int)layer_type;
+        l.name = mem_read_str(&reader, &hash);
+
+        if (mem_read_i32(&reader, &lm, &hash) != 0 ||
+            mem_read_i32(&reader, &ln, &hash) != 0 ||
+            mem_read_i32(&reader, &lk, &hash) != 0 ||
+            mem_read_qparams(&reader, &l.qW, &hash) != 0 ||
+            mem_read_qparams(&reader, &l.qB, &hash) != 0 ||
+            mem_read_qparams(&reader, &l.qA_in, &hash) != 0 ||
+            mem_read_qparams(&reader, &l.qA_out, &hash) != 0 ||
+            mem_read_u32(&reader, &has_bias, &hash) != 0) {
+            free(l.name);
+            model_free(m);
+            return NULL;
+        }
+        l.m = (int)lm;
+        l.n = (int)ln;
+        l.k = (int)lk;
+
+        if (l.layer_type == LAYER_MATMUL) {
+            l.weights = mem_read_tensor(&reader, &hash);
+            if (l.weights == NULL) {
+                free(l.name);
+                model_free(m);
+                return NULL;
+            }
+            if (has_bias) {
+                l.bias = mem_read_tensor(&reader, &hash);
+                if (l.bias == NULL) {
+                    tensor_free(l.weights);
+                    free(l.name);
+                    model_free(m);
+                    return NULL;
+                }
+            }
+        }
+
+        rc = model_add_layer(m, &l);
+        if (l.name != NULL) {
+            free(l.name);
+        }
+        if (l.weights != NULL) {
+            tensor_free(l.weights);
+        }
+        if (l.bias != NULL) {
+            tensor_free(l.bias);
+        }
+
+        if (rc != 0) {
+            model_free(m);
+            return NULL;
+        }
+    }
+
+    if (mem_read_bytes(&reader, &expected_hash, sizeof(expected_hash), NULL) != 0) {
+        model_free(m);
+        return NULL;
+    }
+
+    if (expected_hash != hash) {
+        model_free(m);
+        return NULL;
+    }
+
+    return m;
+}
 /* --- End src/model.c --- */
 
 /* --- Begin src/inference.c --- */
@@ -4179,6 +4451,84 @@ static int run_relu_node(layer_t *layer, tensor_t *current, tensor_t **out)
     return 0;
 }
 
+/* one LAYER_TANH node; FP32 tanh(x), shape preserved */
+static int run_tanh_node(layer_t *layer, tensor_t *current, tensor_t **out)
+{
+    float *pin, *pout;
+    size_t n, i;
+
+    if (layer == NULL || current == NULL) {
+        return -1;
+    }
+    if (current->dtype != DTYPE_FLOAT32) {
+        return -2;
+    }
+
+    *out = tensor_create(DTYPE_FLOAT32, current->ndim, current->shape);
+    if (*out == NULL) {
+        inf_MODEL_WARN("out of memory in layer '%s'\n",
+                   layer->name != NULL ? layer->name : "?");
+        return -3;
+    }
+
+    n = current->nbytes / sizeof(float);
+    pin = (float *)current->data;
+    pout = (float *)(*out)->data;
+    for (i = 0; i < n; i++) {
+        /* High-speed rational polynomial approximation of tanh for real-time DSP */
+        float x = pin[i];
+        if (x < -3.0f) {
+            pout[i] = -1.0f;
+        } else if (x > 3.0f) {
+            pout[i] = 1.0f;
+        } else {
+            float x2 = x * x;
+            pout[i] = x * (27.0f + x2) / (27.0f + 9.0f * x2);
+        }
+    }
+    return 0;
+}
+
+/* one LAYER_SIGMOID node; FP32 1 / (1 + exp(-x)), shape preserved */
+static int run_sigmoid_node(layer_t *layer, tensor_t *current, tensor_t **out)
+{
+    float *pin, *pout;
+    size_t n, i;
+
+    if (layer == NULL || current == NULL) {
+        return -1;
+    }
+    if (current->dtype != DTYPE_FLOAT32) {
+        return -2;
+    }
+
+    *out = tensor_create(DTYPE_FLOAT32, current->ndim, current->shape);
+    if (*out == NULL) {
+        inf_MODEL_WARN("out of memory in layer '%s'\n",
+                   layer->name != NULL ? layer->name : "?");
+        return -3;
+    }
+
+    n = current->nbytes / sizeof(float);
+    pin = (float *)current->data;
+    pout = (float *)(*out)->data;
+    for (i = 0; i < n; i++) {
+        /* Fast sigmoid using tanh relationship: sigmoid(x) = 0.5 * (tanh(x/2) + 1) */
+        float hx = pin[i] * 0.5f;
+        float th;
+        if (hx < -3.0f) {
+            th = -1.0f;
+        } else if (hx > 3.0f) {
+            th = 1.0f;
+        } else {
+            float x2 = hx * hx;
+            th = hx * (27.0f + x2) / (27.0f + 9.0f * x2);
+        }
+        pout[i] = 0.5f * (th + 1.0f);
+    }
+    return 0;
+}
+
 int model_infer(model_t *m, tensor_t *input, tensor_t *output, int num_threads)
 {
     tensor_t *current = NULL;
@@ -4257,6 +4607,20 @@ int model_infer(model_t *m, tensor_t *input, tensor_t *output, int num_threads)
             break;
         case LAYER_RELU:
             rc = run_relu_node(layer, current, &m->layer_outputs[i]);
+            if (rc != 0) {
+                goto fail;
+            }
+            current = m->layer_outputs[i];
+            break;
+        case LAYER_TANH:
+            rc = run_tanh_node(layer, current, &m->layer_outputs[i]);
+            if (rc != 0) {
+                goto fail;
+            }
+            current = m->layer_outputs[i];
+            break;
+        case LAYER_SIGMOID:
+            rc = run_sigmoid_node(layer, current, &m->layer_outputs[i]);
             if (rc != 0) {
                 goto fail;
             }
@@ -4529,6 +4893,38 @@ int model_infer_workspace(model_t *m, tensor_t *input, tensor_t *output,
                 if (p[j] < 0.0f) {
                     p[j] = 0.0f;
                 }
+            }
+        } else if (l->layer_type == LAYER_TANH) {
+            float *p = (float *)current_act->data;
+            size_t count = (size_t)in_rows * (size_t)current_act->shape[1];
+            size_t j;
+            for (j = 0; j < count; j++) {
+                float x = p[j];
+                if (x < -3.0f) {
+                    p[j] = -1.0f;
+                } else if (x > 3.0f) {
+                    p[j] = 1.0f;
+                } else {
+                    float x2 = x * x;
+                    p[j] = x * (27.0f + x2) / (27.0f + 9.0f * x2);
+                }
+            }
+        } else if (l->layer_type == LAYER_SIGMOID) {
+            float *p = (float *)current_act->data;
+            size_t count = (size_t)in_rows * (size_t)current_act->shape[1];
+            size_t j;
+            for (j = 0; j < count; j++) {
+                float hx = p[j] * 0.5f;
+                float th;
+                if (hx < -3.0f) {
+                    th = -1.0f;
+                } else if (hx > 3.0f) {
+                    th = 1.0f;
+                } else {
+                    float x2 = hx * hx;
+                    th = hx * (27.0f + x2) / (27.0f + 9.0f * x2);
+                }
+                p[j] = 0.5f * (th + 1.0f);
             }
         } else if (l->layer_type == LAYER_OUTPUT) {
             break;

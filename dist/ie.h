@@ -757,6 +757,8 @@ int validate_gemm_shapes(tensor_t *A, tensor_t *B, tensor_t *C,
 #define LAYER_RELU         1   /* ReLU on the dequantized activation + requantize */
 #define LAYER_OUTPUT       2   /* terminal identity: emit FP32 model result */
 #define LAYER_RESIDUAL_ADD 3   /* element-wise residual addition from a prior layer */
+#define LAYER_TANH         4   /* hyperbolic tangent activation via fast LUT/approx */
+#define LAYER_SIGMOID      5   /* logistic sigmoid activation via fast LUT/approx */
 
 typedef struct {
     int layer_type;                 /* one of LAYER_*                         */
@@ -963,6 +965,14 @@ int model_save_to_binary(model_t *m, const char *filepath);
  * NULL on any error (file/format/validation/OOM; reason printed to stderr).
  */
 model_t *model_load_from_binary(const char *filepath);
+
+/*
+ * model_load_from_memory - restore a complete model graph directly from a
+ * contiguous memory buffer (e.g. Flash ROM / embedded byte array in .rodata).
+ * Zero file-system calls; performs exact same validation and FNV-1a check.
+ * Returns NULL on error or data corruption.
+ */
+model_t *model_load_from_memory(const void *buffer, size_t size);
 
 #endif /* MODEL_H_INCLUDED */
 /* --- End include/model.h --- */
